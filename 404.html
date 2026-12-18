@@ -19,11 +19,43 @@
         if (t === 'cute') document.documentElement.dataset.theme = 'cute'
       } catch (e) {}
     </script>
-    <script type="module" crossorigin src="/bobtter/assets/index-5f630340.js"></script>
+    <style>
+      /* 起動画面（JS が届く前から表示する。React 側の BootScreen も同じクラスを使う） */
+      .boot-screen { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.75rem; padding: 1rem; text-align: center; background-color: #0c0e10; }
+      .boot-title { font-family: 'Syne', 'Nunito', sans-serif; font-size: 2.25rem; font-weight: 700; color: #5bb8d4; opacity: 0.3; }
+      .boot-status { font-size: 0.8rem; color: #6b7f8a; }
+      .boot-slow { font-size: 0.75rem; color: #6b7f8a; opacity: 0.8; max-width: 20rem; }
+      [data-theme='cute'] .boot-screen { background-color: #eef2f1; }
+      [data-theme='cute'] .boot-title { color: #3fa8cc; font-family: 'M PLUS Rounded 1c', sans-serif; }
+      [data-theme='cute'] .boot-status, [data-theme='cute'] .boot-slow { color: #8a918f; }
+    </style>
+    <script type="module" crossorigin src="/bobtter/assets/index-75c218d5.js"></script>
     <link rel="stylesheet" href="/bobtter/assets/index-b85d10b0.css">
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-screen" role="status" aria-live="polite">
+        <div class="boot-title">Bobtter</div>
+        <div class="boot-status" id="boot-status">画面を準備しています...</div>
+      </div>
+    </div>
+    <script>
+      // JS 本体が届かない・動かないときに、止まった段階を画面に出す（React が描画すると #boot-status は消える）
+      (function () {
+        function say(text) {
+          var el = document.getElementById('boot-status')
+          if (el) el.textContent = text
+        }
+        window.addEventListener('error', function (e) {
+          var t = e.target
+          if (t && t.tagName === 'SCRIPT') say('画面のプログラムを読み込めませんでした。再読み込みしてみてください（段階: プログラムの読み込み）')
+          else if (e.message) say('画面の準備中にエラーが発生しました: ' + e.message)
+        }, true)
+        setTimeout(function () {
+          say('画面の準備に時間がかかっています。通信状況を確認するか、再読み込みしてみてください（段階: プログラムの読み込み）')
+        }, 12000)
+      })()
+    </script>
     
   </body>
 </html>
