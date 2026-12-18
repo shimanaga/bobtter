@@ -17,6 +17,8 @@ interface ChannelPrefsContextValue {
   setVisibility: (channelId: string, visibility: ChannelVisibility) => Promise<string | null>
   getHideReplies: (channelId: string) => boolean
   setHideReplies: (channelId: string, value: boolean) => Promise<string | null>
+  /** 端末のキャッシュかサーバーから設定を読み終えたか */
+  prefsReady: boolean
 }
 
 const ChannelPrefsContext = createContext<ChannelPrefsContextValue | null>(null)
@@ -42,16 +44,18 @@ export function ChannelPrefsProvider({ channels, children }: { channels: Channel
   const { user, profile } = useAuth()
   const uid = user?.id
   const [prefs, setPrefs] = useState<Map<string, Pref>>(() => (uid && readPrefsCache(uid)) || new Map())
+  const [prefsReady, setPrefsReady] = useState(() => !!(uid && readPrefsCache(uid)))
 
   useEffect(() => {
     if (!uid) return
     const cached = readPrefsCache(uid)
-    if (cached) setPrefs(cached)
+    if (cached) { setPrefs(cached); setPrefsReady(true) }
     supabase
       .from('user_channel_preferences')
       .select('channel_id, position, visibility, hide_replies')
       .eq('user_id', uid)
       .then(({ data }) => {
+        setPrefsReady(true)
         if (!data) return
         const map = new Map<string, Pref>()
         data.forEach(p => map.set(p.channel_id, {
@@ -64,9 +68,10 @@ export function ChannelPrefsProvider({ channels, children }: { channels: Channel
   }, [uid])
 
   // 設定が変わるたびキャッシュへ書き戻す（move / setVisibility 等の更新も含む）
+  // 設定が 0 件でも保存しておく（次回「キャッシュあり＝設定確定」として即座に読み込めるように）
   useEffect(() => {
-    if (uid && prefs.size > 0) writePrefsCache(uid, prefs)
-  }, [uid, prefs])
+    if (uid && prefsReady) writePrefsCache(uid, prefs)
+  }, [uid, prefs, prefsReady])
 
   const allSorted = useMemo<ChannelWithPref[]>(() => {
     return [...channels]
@@ -159,7 +164,7 @@ export function ChannelPrefsProvider({ channels, children }: { channels: Channel
   }
 
   return (
-    <ChannelPrefsContext.Provider value={{ visibleChannels, mainExcludedIds, allSorted, move, setVisibility, getHideReplies, setHideReplies }}>
+    <ChannelPrefsContext.Provider value={{ visibleChannels, mainExcludedIds, allSorted, move, setVisibility, getHideReplies, setHideReplies, prefsReady }}>
       {children}
     </ChannelPrefsContext.Provider>
   )

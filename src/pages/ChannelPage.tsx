@@ -13,7 +13,7 @@ interface ChannelPageProps {
 export default function ChannelPage({ channels }: ChannelPageProps) {
   const { slug } = useParams<{ slug: string }>()
   const channel = channels.find(c => c.slug === slug)
-  const { items, loading, loadingMore, hasMore, fetchMore, updateItem, deleteItem, addPost } = useTimeline(slug)
+  const { items, loading, loadingMore, hasMore, fetchMore, updateItem, deleteItem, addPost } = useTimeline({ channelSlug: slug, channelId: channel?.id })
   const { getHideReplies, setHideReplies } = useChannelPrefs()
 
   const hideReplies = channel ? getHideReplies(channel.id) : false

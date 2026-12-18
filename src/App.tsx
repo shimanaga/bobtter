@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import { ChannelPrefsProvider } from './contexts/ChannelPrefsContext'
@@ -9,10 +9,12 @@ import Layout from './components/Layout'
 import LoginPage from './pages/LoginPage'
 import HomePage from './pages/HomePage'
 import ChannelPage from './pages/ChannelPage'
-import BookmarksPage from './pages/BookmarksPage'
-import ProfilePage from './pages/ProfilePage'
-import AdminPage from './pages/AdminPage'
 import PostDetailPage from './pages/PostDetailPage'
+
+// 開く頻度の低い画面は別ファイルに分け、最初に読み込む JS を小さくする
+const BookmarksPage = lazy(() => import('./pages/BookmarksPage'))
+const ProfilePage = lazy(() => import('./pages/ProfilePage'))
+const AdminPage = lazy(() => import('./pages/AdminPage'))
 
 const CHANNELS_CACHE_KEY = 'bobtter:channels'
 
@@ -59,9 +61,9 @@ function AppRoutes() {
         <Route element={<Layout />}>
           <Route path="/" element={<HomePage channels={channels} />} />
           <Route path="/ch/:slug" element={<ChannelPage channels={channels} />} />
-          <Route path="/bookmarks" element={<BookmarksPage channels={channels} />} />
-          <Route path="/profile" element={<ProfilePage />} />
-          <Route path="/admin" element={<AdminPage />} />
+          <Route path="/bookmarks" element={<Suspense fallback={null}><BookmarksPage channels={channels} /></Suspense>} />
+          <Route path="/profile" element={<Suspense fallback={null}><ProfilePage /></Suspense>} />
+          <Route path="/admin" element={<Suspense fallback={null}><AdminPage /></Suspense>} />
           <Route path="/post/:id" element={<PostDetailPage channels={channels} />} />
         </Route>
         <Route path="/login" element={<Navigate to="/" replace />} />

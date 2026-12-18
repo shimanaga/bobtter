@@ -21,6 +21,17 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 }
 
+const ALLOWED_TYPES: Record<string, string> = {
+  'image/webp': 'webp',
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+  'video/webm': 'webm',
+  'video/x-m4v': 'm4v',
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
 
@@ -37,16 +48,31 @@ Deno.serve(async (req) => {
     const { data: { user }, error: authError } = await supabase.auth.getUser()
     if (authError || !user) return json({ error: '認証が無効です' }, 401)
 
-    const { folder, ext, content_type } = await req.json() as {
+    // 招待済みメンバー（profiles に行がある）だけに発行する
+    const { data: member } = await supabase.from('profiles').select('id, is_admin').eq('id', user.id).maybeSingle()
+    if (!member) return json({ error: '権限がありません' }, 403)
+
+    const { folder, content_type, size } = await req.json() as {
       folder: string
-      ext: string
-      content_type?: string
+      content_type: string
+      size?: number
     }
     if (!['posts', 'avatars', 'reactions'].includes(folder)) return json({ error: '不正なフォルダです' }, 400)
+    if (folder === 'reactions' && !member.is_admin) return json({ error: '権限がありません' }, 403)
+
+    // 拡張子はクライアントから受け取らず、許可した Content-Type から決める。
+    // （以前は ext をそのままキーに連結していたため "../" でバケット内の任意のファイルを上書きできた）
+    const ext = ALLOWED_TYPES[content_type]
+    if (!ext) return json({ error: '対応していないファイル形式です' }, 400)
 
     // 動画は posts フォルダのみ許可
-    const isVideo = content_type?.startsWith('video/')
+    const isVideo = content_type.startsWith('video/')
     if (isVideo && folder !== 'posts') return json({ error: '動画は posts フォルダのみ許可されています' }, 400)
+
+    const maxBytes = isVideo ? 50 * 1024 * 1024 : 10 * 1024 * 1024
+    if (typeof size !== 'number' || size <= 0 || size > maxBytes) {
+      return json({ error: 'ファイルサイズが大きすぎます' }, 400)
+    }
 
     // R2 クライアント
     const r2 = new AwsClient({
@@ -68,9 +94,10 @@ Deno.serve(async (req) => {
     // X-Amz-Expires はクエリパラメータとして URL に含める必要がある
     const url = new URL(endpoint)
     url.searchParams.set('X-Amz-Expires', '300')
+    // Content-Type も署名に含め、発行時に宣言した形式以外（text/html など）では PUT できないようにする
     const signedReq = await r2.sign(
-      new Request(url.toString(), { method: 'PUT' }),
-      { aws: { signQuery: true, unsignedPayload: true } },
+      new Request(url.toString(), { method: 'PUT', headers: { 'Content-Type': content_type } }),
+      { aws: { signQuery: true, unsignedPayload: true, allHeaders: true } },
     )
 
     return json({

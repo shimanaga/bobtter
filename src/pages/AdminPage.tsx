@@ -13,7 +13,7 @@ interface EditState {
 }
 
 export default function AdminPage() {
-  const { profile } = useAuth()
+  const { profile, profileLoaded } = useAuth()
   const navigate = useNavigate()
   const [channels, setChannels] = useState<Channel[]>([])
   const [loading, setLoading] = useState(true)
@@ -45,6 +45,8 @@ export default function AdminPage() {
   const uploadingForTypeRef = useRef<string | null>(null)
 
   useEffect(() => {
+    // プロフィールの取得完了前に判定すると、管理者でもリロード時にホームへ戻されてしまう
+    if (!profileLoaded) return
     if (!profile?.is_admin) { navigate('/'); return }
     Promise.all([
       supabase.from('channels').select('*').order('position'),
@@ -54,7 +56,7 @@ export default function AdminPage() {
       setReactionTypes(rt ?? [])
       setLoading(false)
     })
-  }, [profile, navigate])
+  }, [profile?.is_admin, profileLoaded, navigate])
 
   useEffect(() => {
     if (channels.length === 0) return

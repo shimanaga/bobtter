@@ -3,24 +3,39 @@ import { createPortal } from 'react-dom'
 import { SmilePlus } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import type { ReactionType, ReactionSummary } from '../lib/database.types'
+import { readCache, writeCache } from '../lib/localCache'
 
 // reaction_types はほぼ変わらないのでモジュールレベルでキャッシュ
-let cachedReactionTypes: ReactionType[] | null = null
+// 前回の一覧を端末に保存しておき、起動直後からリアクションを表示する（裏で取り直す）
+let cachedReactionTypes: ReactionType[] | null = readCache<ReactionType[]>('reaction_types')
+// 読み込み中の Promise を共有し、ReactionBar が何十個同時にマウントされても 1 回しか取りに行かない
+let inflight: Promise<ReactionType[]> | null = null
+let revalidated = false
 const reactionTypeListeners = new Set<() => void>()
 
-async function loadReactionTypes(): Promise<ReactionType[]> {
-  if (cachedReactionTypes) return cachedReactionTypes
-  const { data } = await supabase
-    .from('reaction_types')
-    .select('*')
-    .order('position')
-  cachedReactionTypes = data ?? []
-  reactionTypeListeners.forEach(fn => fn())
-  return cachedReactionTypes
+function loadReactionTypes(): Promise<ReactionType[]> {
+  if (cachedReactionTypes && revalidated) return Promise.resolve(cachedReactionTypes)
+  if (inflight) return inflight
+  inflight = (async () => {
+    const { data } = await supabase
+      .from('reaction_types')
+      .select('*')
+      .order('position')
+    if (data) {
+      cachedReactionTypes = data
+      revalidated = true
+      writeCache('reaction_types', data)
+    }
+    inflight = null
+    reactionTypeListeners.forEach(fn => fn())
+    return cachedReactionTypes ?? []
+  })()
+  return inflight
 }
 
 export function invalidateReactionTypesCache() {
-  cachedReactionTypes = null
+  revalidated = false
+  loadReactionTypes()
 }
 
 interface ReactionBarProps {
@@ -35,10 +50,9 @@ export default function ReactionBar({ reactions, onToggle }: ReactionBarProps) {
   const btnRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
-    if (cachedReactionTypes) return
-    loadReactionTypes().then(types => setReactionTypes(types))
     const update = () => setReactionTypes(cachedReactionTypes ?? [])
     reactionTypeListeners.add(update)
+    loadReactionTypes()
     return () => { reactionTypeListeners.delete(update) }
   }, [])
 

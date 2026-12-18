@@ -12,6 +12,8 @@ import { useAuth } from '../contexts/AuthContext'
 import { useTheme } from '../contexts/ThemeContext'
 import type { Channel, PostWithMeta } from '../lib/database.types'
 import PostComposer from './PostComposer'
+import AvatarImage from './AvatarImage'
+import { readCache, writeCache } from '../lib/localCache'
 
 interface PostCardProps {
   post: PostWithMeta
@@ -112,10 +114,10 @@ function ImageGrid({ urls, onOpen }: { urls: string[]; onOpen: (imageIndex: numb
   if (n === 1) {
     const url = urls[0]
     return isVideoUrl(url) ? (
-      <video src={url} controls className="mt-3 rounded-xl w-full" style={{ maxHeight: GRID_H, border: '1px solid var(--border)' }} />
+      <video src={url} controls preload="metadata" playsInline className="mt-3 rounded-xl w-full" style={{ maxHeight: GRID_H, border: '1px solid var(--border)' }} />
     ) : (
       <button onClick={() => onOpen(0)} className="mt-3 block w-full cursor-zoom-in">
-        <img src={url} alt="添付画像" className="rounded-xl w-full object-cover" style={{ maxHeight: GRID_H, border: '1px solid var(--border)' }} />
+        <img src={url} alt="添付画像" loading="lazy" decoding="async" className="rounded-xl w-full object-cover" style={{ maxHeight: GRID_H, border: '1px solid var(--border)' }} />
       </button>
     )
   }
@@ -139,6 +141,8 @@ function ImageGrid({ urls, onOpen }: { urls: string[]; onOpen: (imageIndex: numb
             key={i}
             src={url}
             controls
+            preload="metadata"
+            playsInline
             className="w-full h-full object-cover"
             style={n === 3 && i === 0 ? { gridRow: '1 / 3' } : {}}
           />
@@ -149,7 +153,7 @@ function ImageGrid({ urls, onOpen }: { urls: string[]; onOpen: (imageIndex: numb
             className="w-full h-full overflow-hidden cursor-zoom-in"
             style={n === 3 && i === 0 ? { gridRow: '1 / 3' } : {}}
           >
-            <img src={url} alt={`添付画像 ${i + 1}`} className="w-full h-full object-cover" />
+            <img src={url} alt={`添付画像 ${i + 1}`} loading="lazy" decoding="async" className="w-full h-full object-cover" />
           </button>
         )
       )}
@@ -186,6 +190,27 @@ interface OgpData {
   siteName?: string | null
 }
 const ogpCache = new Map<string, OgpData | null>()
+const OGP_CACHE_TTL = 24 * 60 * 60 * 1000
+
+/**
+ * 要素が画面に近づいたら true になる。
+ * 埋め込み（YouTube・X・SoundCloud・OGP）は 1 件ごとに重い通信が発生するので、
+ * タイムラインを開いた瞬間に 30 件ぶん同時に始めず、見えそうになってから読み込む。
+ */
+function useNearViewport<T extends Element>(): [React.RefObject<T>, boolean] {
+  const ref = useRef<T>(null)
+  const [near, setNear] = useState(false)
+  useEffect(() => {
+    if (near || !ref.current) return
+    if (typeof IntersectionObserver === 'undefined') { setNear(true); return }
+    const io = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) { setNear(true); io.disconnect() }
+    }, { rootMargin: '600px 0px' })
+    io.observe(ref.current)
+    return () => io.disconnect()
+  }, [near])
+  return [ref, near]
+}
 
 function RichText({ text }: { text: string }) {
   const parts: React.ReactNode[] = []
@@ -208,28 +233,40 @@ function RichText({ text }: { text: string }) {
   return <>{parts}</>
 }
 
+function readOgp(url: string): OgpData | null | undefined {
+  if (ogpCache.has(url)) return ogpCache.get(url)
+  const stored = readCache<OgpData | null>(`ogp:${url}`, OGP_CACHE_TTL)
+  if (stored !== null) { ogpCache.set(url, stored); return stored }
+  return undefined
+}
+
 function OgpCard({ url }: { url: string }) {
-  const [ogp, setOgp] = useState<OgpData | null | undefined>(
-    ogpCache.has(url) ? ogpCache.get(url) : undefined
-  )
+  const [ogp, setOgp] = useState<OgpData | null | undefined>(() => readOgp(url))
+  const [ref, near] = useNearViewport<HTMLDivElement>()
 
   useEffect(() => {
-    if (ogpCache.has(url)) return
-    const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string
-    const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string
-    fetch(`${supabaseUrl}/functions/v1/get-ogp?url=${encodeURIComponent(url)}`, {
-      headers: { Authorization: `Bearer ${anonKey}` },
-    })
-      .then(r => r.ok ? r.json() : null)
-      .then((data: OgpData | null) => {
-        const result = data?.title ? data : null
-        ogpCache.set(url, result)
-        setOgp(result)
-      })
-      .catch(() => { ogpCache.set(url, null); setOgp(null) })
-  }, [url])
+    if (!near || ogp !== undefined) return
+    let active = true
+    ;(async () => {
+      // get-ogp はメンバー限定なので、ログイン中のアクセストークンを付けて呼ぶ
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session) return
+      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string
+      const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string
+      const res = await fetch(`${supabaseUrl}/functions/v1/get-ogp?url=${encodeURIComponent(url)}`, {
+        headers: { Authorization: `Bearer ${session.access_token}`, apikey: anonKey },
+      }).catch(() => null)
+      const data: OgpData | null = res?.ok ? await res.json().catch(() => null) : null
+      const result = data?.title ? data : null
+      ogpCache.set(url, result)
+      // 取得に成功したものだけ端末に保存（一時的な失敗を 1 日引きずらないように）
+      if (result) writeCache(`ogp:${url}`, result)
+      if (active) setOgp(result)
+    })()
+    return () => { active = false }
+  }, [url, near, ogp])
 
-  if (!ogp?.title) return null
+  if (!ogp?.title) return <div ref={ref} />
 
   return (
     <a href={url} target="_blank" rel="noopener noreferrer"
@@ -237,8 +274,8 @@ function OgpCard({ url }: { url: string }) {
       className="mt-3 flex overflow-hidden rounded-xl hover:opacity-80 transition-opacity"
       style={{ border: '1px solid var(--border)', backgroundColor: 'var(--bg-raised)', textDecoration: 'none', display: 'flex' }}
     >
-      {ogp.image && (
-        <img src={ogp.image} alt="" className="w-20 h-20 object-cover shrink-0"
+      {ogp.image && /^https?:\/\//.test(ogp.image) && (
+        <img src={ogp.image} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" className="w-20 h-20 object-cover shrink-0"
           onError={e => { (e.target as HTMLImageElement).style.display = 'none' }} />
       )}
       <div className="p-3 min-w-0 flex flex-col justify-center gap-0.5">
@@ -271,9 +308,11 @@ function SoundCloudEmbed({ url }: { url: string }) {
   const [html, setHtml] = useState<string | null | undefined>(
     soundCloudHtmlCache.has(url) ? soundCloudHtmlCache.get(url) : undefined
   )
+  const [ref, near] = useNearViewport<HTMLDivElement>()
 
   useEffect(() => {
     if (soundCloudHtmlCache.has(url)) { setHtml(soundCloudHtmlCache.get(url) ?? null); return }
+    if (!near) return
     fetch(`https://soundcloud.com/oembed?url=${encodeURIComponent(url)}&format=json`)
       .then(r => r.ok ? r.json() : null)
       .then((data: { html?: string } | null) => {
@@ -282,9 +321,9 @@ function SoundCloudEmbed({ url }: { url: string }) {
         setHtml(result)
       })
       .catch(() => { soundCloudHtmlCache.set(url, null); setHtml(null) })
-  }, [url])
+  }, [url, near])
 
-  if (!html) return null
+  if (!html) return <div ref={ref} />
 
   return (
     <div
@@ -318,10 +357,12 @@ function TwitterEmbed({ url }: { url: string }) {
     tweetHtmlCache.has(cacheKey) ? tweetHtmlCache.get(cacheKey) : undefined
   )
   const containerRef = useRef<HTMLDivElement>(null)
+  const [nearRef, near] = useNearViewport<HTMLDivElement>()
 
   useEffect(() => {
     if (tweetHtmlCache.has(cacheKey)) { setHtml(tweetHtmlCache.get(cacheKey) ?? null); return }
     setHtml(undefined)
+    if (!near) return
     fetch(`https://publish.twitter.com/oembed?url=${encodeURIComponent(url)}&omit_script=true&theme=${twTheme}&dnt=true`)
       .then(r => r.ok ? r.json() : null)
       .then((data: { html?: string } | null) => {
@@ -330,7 +371,7 @@ function TwitterEmbed({ url }: { url: string }) {
         setHtml(result)
       })
       .catch(() => { tweetHtmlCache.set(cacheKey, null); setHtml(null) })
-  }, [url, twTheme, cacheKey])
+  }, [url, twTheme, cacheKey, near])
 
   useEffect(() => {
     if (!html || !containerRef.current) return
@@ -339,7 +380,7 @@ function TwitterEmbed({ url }: { url: string }) {
     tw?.ready?.((t: any) => t.widgets.load(containerRef.current))
   }, [html])
 
-  if (!html) return null
+  if (!html) return <div ref={nearRef} />
 
   return (
     <div
@@ -357,7 +398,9 @@ function UrlEmbed({ url }: { url: string }) {
       <div className="mt-3 rounded-xl overflow-hidden" style={{ border: '1px solid var(--border)' }}>
         <div style={{ position: 'relative', paddingBottom: '56.25%', height: 0 }}>
           <iframe
-            src={`https://www.youtube.com/embed/${ytId}`}
+            src={`https://www.youtube.com/embed/${encodeURIComponent(ytId)}`}
+            loading="lazy"
+            title="YouTube"
             style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', border: 'none' }}
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             allowFullScreen
@@ -412,8 +455,11 @@ export default function PostCard({ post, channels, onUpdate, onDelete, showChann
     }
   }
 
+  // 本人の記名投稿か、管理者ならすべての投稿を削除できる（DB の RLS でも同じ条件）
+  const canDelete = !!profile && (post.user_id === profile.id || profile.is_admin)
+
   async function handleDelete() {
-    if (!profile || post.user_id !== profile.id) return
+    if (!canDelete) return
     const { error } = await supabase.from('posts').delete().eq('id', post.id)
     if (error) return
     onDelete?.(post.id)
@@ -474,7 +520,7 @@ export default function PostCard({ post, channels, onUpdate, onDelete, showChann
         .order('created_at', { ascending: true })
 
       if (data && profile) {
-        const metaMap = await fetchPostsMeta(data.map(p => p.id), profile.id)
+        const metaMap = await fetchPostsMeta(data.map(p => p.id))
         setReplies(data.map(p => ({ ...p, ...metaOf(metaMap, p.id) })))
       }
     } finally {
@@ -557,8 +603,8 @@ export default function PostCard({ post, channels, onUpdate, onDelete, showChann
                   color: isNotice ? '#ffc86f' : post.is_anonymous ? 'var(--text-3)' : 'var(--accent)',
                 }}
               >
-                {post.profiles?.avatar_url && !post.is_anonymous && !isNotice ? (
-                  <img src={post.profiles.avatar_url} alt="" className="w-full h-full object-cover" />
+                {!post.is_anonymous && !isNotice ? (
+                  <AvatarImage url={post.profiles?.avatar_url} fallback={avatarText.toUpperCase()} />
                 ) : (
                   avatarText.toUpperCase()
                 )}
@@ -669,7 +715,7 @@ export default function PostCard({ post, channels, onUpdate, onDelete, showChann
                   />
                 </button>
 
-                {profile?.id === post.user_id && onDelete && (
+                {canDelete && onDelete && (
                   <button
                     onClick={() => setConfirmDelete(true)}
                     className="flex items-center gap-1.5 text-xs transition-colors group ml-auto"

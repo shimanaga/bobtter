@@ -51,7 +51,7 @@ export default function PostDetailPage({ channels }: Props) {
 
       const endMeta = beginLoading('リアクションを読み込んでいます...')
       const [metaMap, parentRes] = await Promise.all([
-        fetchPostsMeta(metaIds, user!.id),
+        fetchPostsMeta(metaIds),
         postData.parent_id
           ? supabase.from('posts').select(POST_SELECT).eq('id', postData.parent_id).single()
           : Promise.resolve(null),
