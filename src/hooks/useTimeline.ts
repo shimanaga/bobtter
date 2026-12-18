@@ -301,8 +301,10 @@ export function useTimeline({ channelSlug, channelId, excludeChannelIds, enabled
       setLoading(true)
     }
 
-    // キャッシュ表示中は「最新を確認中」、何も出ていないときは「読み込み中」
-    const endPosts = beginLoading(cached ? '最新の投稿を確認しています...' : '投稿を読み込んでいます...')
+    // 何も出ていないときだけ表示する。キャッシュを出している間の確認は、長引いたときだけ表示
+    const endPosts = cached
+      ? beginLoading('最新の投稿を確認しています...', { quiet: true })
+      : beginLoading('投稿を読み込んでいます...')
     const { data } = await buildQuery().finally(endPosts)
     if (loadTokenRef.current !== token) return
     if (!data) { setLoading(false); return }
@@ -323,7 +325,8 @@ export function useTimeline({ channelSlug, channelId, excludeChannelIds, enabled
     }
 
     // Phase 2: いいね数・リアクション等のメタと親投稿を並列で取得して差し替え
-    const endMeta = beginLoading('リアクションを読み込んでいます...')
+    // 投稿自体はもう表示されているので、数字の更新は長引いたときだけ表示する
+    const endMeta = beginLoading('リアクションを読み込んでいます...', { quiet: true })
     const enrichedMap = await enrichBatch(data, uid).finally(endMeta)
     if (loadTokenRef.current !== token) return
 
