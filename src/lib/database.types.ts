@@ -307,7 +307,7 @@ export interface Database {
     }
     Functions: {
       get_posts_meta: {
-        Args: { p_ids: string[]; p_uid: string }
+        Args: { p_ids: string[] }
         Returns: {
           post_id: string
           likes_count: number

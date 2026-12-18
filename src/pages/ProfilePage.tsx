@@ -5,6 +5,7 @@ import { useAuth } from '../contexts/AuthContext'
 import { useChannelPrefs } from '../contexts/ChannelPrefsContext'
 import { uploadAvatar } from '../lib/uploadImage'
 import AvatarCropperModal from '../components/AvatarCropperModal'
+import AvatarImage from '../components/AvatarImage'
 import ThemeToggle from '../components/ThemeToggle'
 import type { ChannelVisibility } from '../lib/database.types'
 
@@ -36,6 +37,16 @@ export default function ProfilePage() {
   const [pendingReset, setPendingReset] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
+
+  // プロフィールは非同期で届くので、届いた時点（と保存後の再取得時）にフォームへ反映する。
+  // （useState の初期値だけだと、/profile を直接開いたときフォームが空のままになっていた）
+  useEffect(() => {
+    if (!profile) return
+    setDisplayName(profile.display_name ?? '')
+    setUsername(profile.username ?? '')
+    setBio(profile.bio ?? '')
+    setUsernameStatus('idle')
+  }, [profile?.id, profile?.display_name, profile?.username, profile?.bio])
 
   useEffect(() => {
     let active = true
@@ -210,9 +221,7 @@ export default function ProfilePage() {
             }}
             onClick={() => fileInputRef.current?.click()}
           >
-            {displayAvatarUrl ? (
-              <img src={displayAvatarUrl} alt="" className="w-full h-full object-cover" />
-            ) : avatarText}
+            <AvatarImage url={displayAvatarUrl} fallback={avatarText} />
           </div>
           <button
             type="button"
@@ -273,7 +282,6 @@ export default function ProfilePage() {
               required
               className="input-base flex-1"
               maxLength={15}
-              pattern="[a-zA-Z0-9_]+"
             />
             <span className="text-xs font-mono w-16 text-right shrink-0" style={{
               color: usernameStatus === 'available' ? '#6abf69'

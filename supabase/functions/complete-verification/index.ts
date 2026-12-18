@@ -2,7 +2,7 @@
  * complete-verification
  *
  * フロントエンドから呼ばれる Edge Function。
- * 1. コードを検証
+ * 1. コードを検証（request_id + 6桁コード。試行回数制限あり）
  * 2. 新規ユーザーなら auth.users + profiles を作成
  * 3. 既存ユーザーなら認証のみ
  * 4. Supabase セッション（access_token / refresh_token）を返す
@@ -26,13 +26,13 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { discord_id, code } = await req.json() as {
-      discord_id: string
-      code: string
+    const { request_id, code } = await req.json() as {
+      request_id?: string
+      code?: string
     }
 
-    if (!discord_id || !code) {
-      return json({ error: 'パラメーターが不足しています' }, 400)
+    if (!request_id || !code || !/^[0-9a-f-]{36}$/i.test(request_id) || !/^\d{6}$/.test(code)) {
+      return json({ error: 'パラメーターが不正です' }, 400)
     }
 
     const supabase = createClient(
@@ -40,32 +40,21 @@ Deno.serve(async (req) => {
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
     )
 
-    // コード検証
-    const { data: verification, error: vErr } = await supabase
-      .from('pending_verifications')
-      .select('*')
-      .eq('discord_id', discord_id)
-      .eq('code', code)
-      .eq('used', false)
-      .gt('expires_at', new Date().toISOString())
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle()
+    // コードを検証して消費する（試行回数の制限・同時実行の排他は DB 関数側で行う）
+    const { data: consumed, error: vErr } = await supabase
+      .rpc('consume_verification', { p_id: request_id, p_code: code })
+    const verification = Array.isArray(consumed) ? consumed[0] : null
 
     if (vErr || !verification) {
-      return json({ error: 'コードが無効か期限切れです' }, 401)
+      if (vErr) console.error('consume_verification error:', vErr)
+      return json({ error: 'コードが無効か期限切れです。何度も間違えた場合は新しいコードを取得してください' }, 401)
     }
-
-    // コードを使用済みにする
-    await supabase
-      .from('pending_verifications')
-      .update({ used: true })
-      .eq('id', verification.id)
+    const discord_id: string = verification.discord_id
 
     // 既存ユーザーか確認
-    let { data: profile } = await supabase
+    const { data: profile } = await supabase
       .from('profiles')
-      .select('id, username')
+      .select('id, avatar_url, discord_avatar_url')
       .eq('discord_id', discord_id)
       .maybeSingle()
 
@@ -125,6 +114,19 @@ Deno.serve(async (req) => {
         return json({ error: 'ユーザーが見つかりません' }, 404)
       }
       userId = authUser.user.id
+
+      // Discord 側でアバターを変えると旧 URL は 404 になるため、ログインのたびに取り直す。
+      // ユーザーが自分でアップロードした画像を使っている場合は avatar_url には触れない。
+      const latest = await fetchDiscordAvatar(discord_id)
+      if (latest && latest !== profile.discord_avatar_url) {
+        const usingDiscordAvatar = !profile.avatar_url || profile.avatar_url === profile.discord_avatar_url
+        await supabase
+          .from('profiles')
+          .update(usingDiscordAvatar
+            ? { discord_avatar_url: latest, avatar_url: latest }
+            : { discord_avatar_url: latest })
+          .eq('id', profile.id)
+      }
     }
 
     // セッション生成（magic link 経由でトークンを取得）
@@ -179,14 +181,15 @@ async function fetchDiscordAvatar(discordId: string): Promise<string | null> {
   try {
     const res = await fetch(`https://discord.com/api/v10/users/${discordId}`, {
       headers: { Authorization: `Bot ${token}` },
+      signal: AbortSignal.timeout(3000),
     })
     if (!res.ok) return null
 
     const user = await res.json() as { avatar: string | null }
 
     if (user.avatar) {
-      // カスタムアバター（WebP、256px）
-      return `https://cdn.discordapp.com/avatars/${discordId}/${user.avatar}.webp?size=256`
+      // カスタムアバター（256px）。WebP を表示できない環境があるため PNG で取得する
+      return `https://cdn.discordapp.com/avatars/${discordId}/${user.avatar}.png?size=256`
     } else {
       // アバター未設定時は Discord のデフォルトアバター
       const index = Number(BigInt(discordId) >> 22n) % 6

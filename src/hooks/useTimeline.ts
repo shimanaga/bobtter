@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../contexts/AuthContext'
 import { POST_SELECT, fetchPostsMeta, metaOf } from '../lib/queries'
 import { beginLoading } from '../lib/loadingBus'
+import { readCache, writeCache } from '../lib/localCache'
 import type { PostWithMeta, ReactionSummary } from '../lib/database.types'
 
 export type TimelineItem =
@@ -10,6 +11,11 @@ export type TimelineItem =
   | { type: 'thread'; parent: PostWithMeta; reply: PostWithMeta }
 
 const PAGE_SIZE = 30
+// 端末に保存する先頭ページの有効期限（これより古ければ使わずに読み込み直す）
+const PERSIST_TTL = 7 * 24 * 60 * 60 * 1000
+
+/** ページ送りのカーソル。created_at が同じ投稿が境目にあっても取りこぼさないよう id も持つ */
+interface Cursor { created_at: string; id: string }
 
 /**
  * バッチ内の投稿＋バッチ外の親投稿をエンリッチして返す。
@@ -31,7 +37,7 @@ async function enrichBatch(
   )]
 
   const [metaMap, parentsRes] = await Promise.all([
-    fetchPostsMeta([...dataIds, ...missingParentIds], userId),
+    fetchPostsMeta([...dataIds, ...missingParentIds]),
     missingParentIds.length > 0
       ? supabase.from('posts').select(POST_SELECT).in('id', missingParentIds)
       : Promise.resolve({ data: [] as any[] }),
@@ -44,19 +50,34 @@ async function enrichBatch(
   return map
 }
 
-// エンリッチ前のプレースホルダー（いいね数等はデフォルト値）で即時表示するためのマップ
-function makePlaceholderMap(data: any[]): Map<string, PostWithMeta> {
+// エンリッチ前のプレースホルダーで即時表示するためのマップ。
+// 画面にすでに出ている投稿（キャッシュ表示中など）は、その時点のいいね数等を引き継いで
+// 数字が一瞬 0 に戻るちらつきを防ぐ。
+function makePlaceholderMap(data: any[], known?: Map<string, PostWithMeta>): Map<string, PostWithMeta> {
   const map = new Map<string, PostWithMeta>()
   data.forEach((p: any) => {
+    const k = known?.get(p.id)
     map.set(p.id, {
       ...p,
-      likes_count: 0,
-      replies_count: 0,
-      liked_by_me: false,
-      bookmarked_by_me: false,
-      reactions: [],
+      likes_count: k?.likes_count ?? 0,
+      replies_count: k?.replies_count ?? 0,
+      liked_by_me: k?.liked_by_me ?? false,
+      bookmarked_by_me: k?.bookmarked_by_me ?? false,
+      reactions: k?.reactions ?? [],
     })
+    if (p.parent_id && known?.has(p.parent_id) && !map.has(p.parent_id)) {
+      map.set(p.parent_id, known.get(p.parent_id)!)
+    }
   })
+  return map
+}
+
+function postsOf(items: TimelineItem[]): Map<string, PostWithMeta> {
+  const map = new Map<string, PostWithMeta>()
+  for (const item of items) {
+    if (item.type === 'post') map.set(item.post.id, item.post)
+    else { map.set(item.parent.id, item.parent); map.set(item.reply.id, item.reply) }
+  }
   return map
 }
 
@@ -114,6 +135,13 @@ function removePostById(prev: TimelineItem[], id: string): TimelineItem[] {
 // slug → channel_id の解決結果をキャッシュ（ページ送り・Realtime のたびに引かない）
 const channelIdBySlug = new Map<string, string>()
 
+// 応答の (created_at, id) が最も古い行をカーソルにする
+function cursorOf(data: any[]): Cursor | null {
+  if (data.length === 0) return null
+  const last = data[data.length - 1]
+  return { created_at: last.created_at, id: last.id }
+}
+
 async function resolveChannelId(slug: string): Promise<string | undefined> {
   const cached = channelIdBySlug.get(slug)
   if (cached) return cached
@@ -124,7 +152,8 @@ async function resolveChannelId(slug: string): Promise<string | undefined> {
 
 // タイムラインのメモリキャッシュ（ページ遷移から戻ったとき即時表示し、裏で再検証する）
 // key: `${uid}:${channelSlug ?? 'home'}:${excludeIds}`
-const timelineCache = new Map<string, { items: TimelineItem[]; cursor: string | null; hasMore: boolean }>()
+const timelineCache = new Map<string, { items: TimelineItem[]; cursor: Cursor | null; hasMore: boolean }>()
+type PersistedTimeline = { items: TimelineItem[]; cursor: Cursor | null; hasMore: boolean }
 
 // 同一デバイスからのいいね操作をマーク（Realtimeの二重適用防止）
 export const pendingLikeOps = new Set<string>()
@@ -168,7 +197,19 @@ function applyLikeUpdate(item: TimelineItem, postId: string, delta: number, like
   return { ...item, parent: patch(item.parent), reply: patch(item.reply) }
 }
 
-export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) {
+interface UseTimelineOptions {
+  /** チャンネル別タイムラインのとき指定 */
+  channelSlug?: string
+  /** 分かっていれば渡す（slug → id の解決のための 1 往復を省ける） */
+  channelId?: string
+  /** 全体タイムラインから除外するチャンネル */
+  excludeChannelIds?: string[]
+  /** false の間は読み込みを始めない（除外設定が決まる前に引いて二度読みするのを防ぐ） */
+  enabled?: boolean
+}
+
+export function useTimeline({ channelSlug, channelId, excludeChannelIds, enabled = true }: UseTimelineOptions = {}) {
+  if (channelSlug && channelId) channelIdBySlug.set(channelSlug, channelId)
   // セッションさえあればタイムラインを取り始められる（profile の取得完了を待たない）。
   // user.id === profiles.id なのでメタ取得にもそのまま使える。
   const { user } = useAuth()
@@ -182,7 +223,7 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
   const [hasMore, setHasMore] = useState(true)
 
   // カーソル: 最後に取得したバッチの最古の created_at
-  const cursorRef = useRef<string | null>(null)
+  const cursorRef = useRef<Cursor | null>(null)
   // 表示済みの post ID（追加ページで重複を避けるため）
   const displayedIdsRef = useRef(new Set<string>())
   // 初回ロードのトークン（チャンネル切替などで stale な非同期結果を破棄するため）
@@ -198,20 +239,38 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
   }
 
   // items が更新されるたびキャッシュへ書き戻す（Realtime・いいね等の変更も反映される）
+  // 端末（localStorage）にも先頭ページだけ保存し、ページを開き直したとき即座に表示する。
+  // いいね等で items は頻繁に変わるので、書き込みは少し間引く。
   useEffect(() => {
-    if (itemsKeyRef.current === cacheKey && items.length > 0) {
-      timelineCache.set(cacheKey, { items, cursor: cursorRef.current, hasMore })
-    }
+    if (itemsKeyRef.current !== cacheKey || items.length === 0) return
+    timelineCache.set(cacheKey, { items, cursor: cursorRef.current, hasMore })
+    const timer = setTimeout(() => {
+      const head = items.slice(0, PAGE_SIZE)
+      const last = head[head.length - 1]
+      const lastPost = last ? (last.type === 'post' ? last.post : last.reply) : null
+      const persisted: PersistedTimeline = {
+        items: head,
+        cursor: head.length < items.length && lastPost ? { created_at: lastPost.created_at, id: lastPost.id } : cursorRef.current,
+        hasMore: head.length < items.length ? true : hasMore,
+      }
+      writeCache(`timeline:${cacheKey}`, persisted)
+    }, 800)
+    return () => clearTimeout(timer)
   }, [items, hasMore, cacheKey])
 
-  async function buildQuery(lt?: string) {
+  async function buildQuery(before?: Cursor) {
     let query = supabase
       .from('posts')
       .select(POST_SELECT)
       .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
       .limit(PAGE_SIZE)
 
-    if (lt) query = query.lt('created_at', lt)
+    if (before) {
+      query = query.or(
+        `created_at.lt."${before.created_at}",and(created_at.eq."${before.created_at}",id.lt.${before.id})`,
+      )
+    }
 
     if (channelSlug) {
       const chId = await resolveChannelId(channelSlug)
@@ -223,13 +282,14 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
   }
 
   const buildTimeline = useCallback(async () => {
-    if (!uid) return
+    if (!uid || !enabled) return
     const token = ++loadTokenRef.current
     displayedIdsRef.current = new Set()
     cursorRef.current = null
 
-    // キャッシュがあれば即時表示（loading は立てない）→ 裏で最新ページ1を取り直して差し替え
-    const cached = timelineCache.get(cacheKey)
+    // キャッシュがあれば即時表示（loading は立てない）→ 裏で最新ページ1を取り直して差し替え。
+    // メモリ（ページ遷移から戻ったとき）→ 端末保存（ページを開き直したとき）の順に探す。
+    const cached = timelineCache.get(cacheKey) ?? readCache<PersistedTimeline>(`timeline:${cacheKey}`, PERSIST_TTL)
     if (cached) {
       cursorRef.current = cached.cursor
       setHasMore(cached.hasMore)
@@ -247,11 +307,12 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
     if (!data) { setLoading(false); return }
 
     setHasMore(data.length === PAGE_SIZE)
-    cursorRef.current = data.length > 0 ? data[data.length - 1].created_at : null
+    cursorRef.current = cursorOf(data)
 
-    if (!cached) {
-      // Phase 1: エンリッチを待たずプレースホルダーで即時表示（読み込めた投稿から順に表示）
-      const placeholderMap = makePlaceholderMap(data)
+    {
+      // Phase 1: エンリッチを待たずプレースホルダーで即時表示。
+      // キャッシュ表示中でも、新しい投稿が増えていればこの時点で反映する（数字はキャッシュの値を引き継ぐ）
+      const placeholderMap = makePlaceholderMap(data, cached ? postsOf(cached.items) : undefined)
       const { items: placeholderItems } = buildItemsFromBatch(data, placeholderMap, new Set())
       displayedIdsRef.current = new Set()
       trackDisplayed(placeholderItems)
@@ -270,7 +331,7 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
     trackDisplayed(newItems)
     itemsKeyRef.current = cacheKey
     setItems(newItems)
-  }, [uid, channelSlug, excludeKey])
+  }, [uid, channelSlug, excludeKey, enabled])
 
   useEffect(() => { buildTimeline() }, [buildTimeline])
 
@@ -284,7 +345,7 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
       if (!data) return
 
       setHasMore(data.length === PAGE_SIZE)
-      if (data.length > 0) cursorRef.current = data[data.length - 1].created_at
+      if (data.length > 0) cursorRef.current = cursorOf(data)
 
       const enrichedMap = await enrichBatch(data, uid, displayedIdsRef.current)
 
@@ -300,92 +361,109 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
 
   // Realtime
   useEffect(() => {
-    if (!uid) return
+    if (!uid || !enabled) return
+    let cancelled = false
+    let channel: ReturnType<typeof supabase.channel> | null = null
+    const isShown = (postId: string) => displayedIdsRef.current.has(postId)
 
-    const channelName = `timeline-realtime:${channelSlug ?? 'home'}:${excludeKey}`
-    const channel = supabase
-      .channel(channelName)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'posts' }, async payload => {
-        const newPost = payload.new as { id: string; parent_id: string | null; user_id: string | null; channel_id: string }
+    ;(async () => {
+      // チャンネルページでは、そのチャンネルの投稿だけを購読する（返信も親と同じチャンネルに入る）
+      const chId = channelSlug ? await resolveChannelId(channelSlug) : undefined
+      if (cancelled || (channelSlug && !chId)) return
 
-        if (newPost.parent_id) {
+      const channelName = `timeline-realtime:${channelSlug ?? 'home'}:${excludeKey}`
+      channel = supabase
+        .channel(channelName)
+        .on('postgres_changes', {
+          event: 'INSERT', schema: 'public', table: 'posts',
+          ...(chId ? { filter: `channel_id=eq.${chId}` } : {}),
+        }, async payload => {
+          const newPost = payload.new as { id: string; parent_id: string | null; user_id: string | null; channel_id: string }
+          // 除外チャンネルの投稿は、行を取り直す前に捨てる
+          if (!channelSlug && excludeChannelIds?.includes(newPost.channel_id)) return
+          // 返信は、親が画面に出ているときだけ意味がある
+          if (newPost.parent_id && !isShown(newPost.parent_id)) return
+
           const { data } = await supabase.from('posts').select(POST_SELECT).eq('id', newPost.id).single()
-          if (!data) return
-          const reply: PostWithMeta = { ...data, likes_count: 0, replies_count: 0, liked_by_me: false, bookmarked_by_me: false, reactions: [] }
-          setItems(prev => {
-            // 既に表示済みなら追加しない（replyHandlerと二重追加防止）
-            if (prev.some(item => item.type === 'thread' && item.reply.id === reply.id)) return prev
-            let parent: PostWithMeta | undefined
-            for (const item of prev) {
-              if (item.type === 'post' && item.post.id === newPost.parent_id) { parent = { ...item.post, replies_count: item.post.replies_count + 1 }; break }
-              if (item.type === 'thread' && item.reply.id === newPost.parent_id) { parent = { ...item.reply, replies_count: item.reply.replies_count + 1 }; break }
-              if (item.type === 'thread' && item.parent.id === newPost.parent_id) { parent = { ...item.parent, replies_count: item.parent.replies_count + 1 }; break }
-            }
-            if (!parent) return prev
-            const filtered = prev.filter(item => !(item.type === 'post' && item.post.id === newPost.parent_id))
-            return [{ type: 'thread', parent, reply }, ...filtered]
-          })
-          return
-        }
+          if (!data || cancelled) return
+          const post: PostWithMeta = { ...data, likes_count: 0, replies_count: 0, liked_by_me: false, bookmarked_by_me: false, reactions: [] }
 
-        const { data } = await supabase.from('posts').select(POST_SELECT).eq('id', newPost.id).single()
-        if (!data) return
-        if (channelSlug && data.channels?.slug !== channelSlug) return
-        if (!channelSlug && excludeChannelIds?.includes(data.channel_id)) return
-        const post: PostWithMeta = { ...data, likes_count: 0, replies_count: 0, liked_by_me: false, bookmarked_by_me: false, reactions: [] }
-        setItems(prev => {
-          if (prev.some(item => item.type === 'post' && item.post.id === post.id)) return prev
-          return [{ type: 'post', post }, ...prev]
+          if (newPost.parent_id) {
+            setItems(prev => {
+              // 既に表示済みなら追加しない（replyHandlerと二重追加防止）
+              if (prev.some(item => item.type === 'thread' && item.reply.id === post.id)) return prev
+              let parent: PostWithMeta | undefined
+              for (const item of prev) {
+                if (item.type === 'post' && item.post.id === newPost.parent_id) { parent = { ...item.post, replies_count: item.post.replies_count + 1 }; break }
+                if (item.type === 'thread' && item.reply.id === newPost.parent_id) { parent = { ...item.reply, replies_count: item.reply.replies_count + 1 }; break }
+                if (item.type === 'thread' && item.parent.id === newPost.parent_id) { parent = { ...item.parent, replies_count: item.parent.replies_count + 1 }; break }
+              }
+              if (!parent) return prev
+              displayedIdsRef.current.add(post.id)
+              const filtered = prev.filter(item => !(item.type === 'post' && item.post.id === newPost.parent_id))
+              return [{ type: 'thread', parent, reply: post }, ...filtered]
+            })
+            return
+          }
+
+          setItems(prev => {
+            if (prev.some(item => item.type === 'post' && item.post.id === post.id)) return prev
+            displayedIdsRef.current.add(post.id)
+            return [{ type: 'post', post }, ...prev]
+          })
         })
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'likes' }, payload => {
-        if (payload.eventType === 'INSERT') {
-          const { post_id, user_id } = payload.new as { post_id: string; user_id: string }
-          if (user_id === uid) {
-            if (pendingLikeOps.has(post_id)) { pendingLikeOps.delete(post_id); return }
-            setItems(prev => prev.map(item => applyLikeUpdate(item, post_id, 1, true)))
-            return
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'likes' }, payload => {
+          if (payload.eventType === 'INSERT') {
+            const { post_id, user_id } = payload.new as { post_id: string; user_id: string }
+            if (!isShown(post_id)) return
+            if (user_id === uid) {
+              if (pendingLikeOps.has(post_id)) { pendingLikeOps.delete(post_id); return }
+              setItems(prev => prev.map(item => applyLikeUpdate(item, post_id, 1, true)))
+              return
+            }
+            setItems(prev => prev.map(item => applyLikeUpdate(item, post_id, 1)))
+          } else if (payload.eventType === 'DELETE') {
+            // likes の主キーを (post_id, user_id) にしたので、DELETE でも両方が届く
+            const old = payload.old as Partial<{ post_id: string; user_id: string }>
+            if (!old.post_id || !isShown(old.post_id)) return
+            if (old.user_id === uid) {
+              if (pendingLikeOps.has(old.post_id)) { pendingLikeOps.delete(old.post_id); return }
+              setItems(prev => prev.map(item => applyLikeUpdate(item, old.post_id!, -1, false)))
+              return
+            }
+            setItems(prev => prev.map(item => applyLikeUpdate(item, old.post_id!, -1)))
           }
-          setItems(prev => prev.map(item => applyLikeUpdate(item, post_id, 1)))
-        } else if (payload.eventType === 'DELETE') {
-          const old = payload.old as Partial<{ post_id: string; user_id: string }>
-          if (!old.post_id) return
-          if (old.user_id === uid) {
-            if (pendingLikeOps.has(old.post_id)) { pendingLikeOps.delete(old.post_id); return }
-            setItems(prev => prev.map(item => applyLikeUpdate(item, old.post_id!, -1, false)))
-            return
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'reactions' }, payload => {
+          if (payload.eventType === 'INSERT') {
+            const { post_id, user_id, reaction_type } = payload.new as { post_id: string; user_id: string; reaction_type: string }
+            if (!isShown(post_id)) return
+            const key = `${post_id}:${reaction_type}`
+            if (user_id === uid) {
+              if (pendingReactionOps.has(key)) { pendingReactionOps.delete(key); return }
+              setItems(prev => prev.map(item => applyReactionUpdate(item, post_id, reaction_type, 1, true)))
+              return
+            }
+            setItems(prev => prev.map(item => applyReactionUpdate(item, post_id, reaction_type, 1)))
+          } else if (payload.eventType === 'DELETE') {
+            const old = payload.old as Partial<{ post_id: string; user_id: string; reaction_type: string }>
+            if (!old.post_id || !old.reaction_type || !isShown(old.post_id)) return
+            const key = `${old.post_id}:${old.reaction_type}`
+            if (old.user_id === uid) {
+              if (pendingReactionOps.has(key)) { pendingReactionOps.delete(key); return }
+              setItems(prev => prev.map(item => applyReactionUpdate(item, old.post_id!, old.reaction_type!, -1, false)))
+              return
+            }
+            setItems(prev => prev.map(item => applyReactionUpdate(item, old.post_id!, old.reaction_type!, -1)))
           }
-          setItems(prev => prev.map(item => applyLikeUpdate(item, old.post_id!, -1)))
-        }
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'reactions' }, payload => {
-        if (payload.eventType === 'INSERT') {
-          const { post_id, user_id, reaction_type } = payload.new as { post_id: string; user_id: string; reaction_type: string }
-          const key = `${post_id}:${reaction_type}`
-          if (user_id === uid) {
-            if (pendingReactionOps.has(key)) { pendingReactionOps.delete(key); return }
-            setItems(prev => prev.map(item => applyReactionUpdate(item, post_id, reaction_type, 1, true)))
-            return
-          }
-          setItems(prev => prev.map(item => applyReactionUpdate(item, post_id, reaction_type, 1)))
-        } else if (payload.eventType === 'DELETE') {
-          const old = payload.old as Partial<{ post_id: string; user_id: string; reaction_type: string }>
-          if (!old.post_id || !old.reaction_type) return
-          const key = `${old.post_id}:${old.reaction_type}`
-          if (old.user_id === uid) {
-            if (pendingReactionOps.has(key)) { pendingReactionOps.delete(key); return }
-            setItems(prev => prev.map(item => applyReactionUpdate(item, old.post_id!, old.reaction_type!, -1, false)))
-            return
-          }
-          setItems(prev => prev.map(item => applyReactionUpdate(item, old.post_id!, old.reaction_type!, -1)))
-        }
-      })
-      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'posts' }, payload => {
-        const old = payload.old as Partial<{ id: string }>
-        if (!old.id) return
-        setItems(prev => removePostById(prev, old.id!))
-      })
-      .subscribe()
+        })
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'posts' }, payload => {
+          const old = payload.old as Partial<{ id: string }>
+          if (!old.id || !isShown(old.id)) return
+          setItems(prev => removePostById(prev, old.id!))
+        })
+        .subscribe()
+    })()
 
     const replyHandler = (e: Event) => {
       const { reply, parentId } = (e as CustomEvent).detail as { reply: PostWithMeta; parentId: string }
@@ -399,6 +477,7 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
           if (item.type === 'thread' && item.parent.id === parentId) { parent = item.parent; break }
         }
         if (!parent) return prev
+        displayedIdsRef.current.add(reply.id)
         const filtered = prev.filter(item => !(item.type === 'post' && item.post.id === parentId))
         return [{ type: 'thread', parent, reply }, ...filtered]
       })
@@ -406,10 +485,11 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
     window.addEventListener('reply-posted', replyHandler)
 
     return () => {
-      supabase.removeChannel(channel)
+      cancelled = true
+      if (channel) supabase.removeChannel(channel)
       window.removeEventListener('reply-posted', replyHandler)
     }
-  }, [uid, channelSlug, excludeKey, buildTimeline])
+  }, [uid, channelSlug, excludeKey, enabled])
 
   function updateItem(updated: PostWithMeta) {
     setItems(prev => prev.map(item => {
@@ -431,6 +511,7 @@ export function useTimeline(channelSlug?: string, excludeChannelIds?: string[]) 
   function addPost(post: PostWithMeta) {
     setItems(prev => {
       if (prev.some(item => item.type === 'post' && item.post.id === post.id)) return prev
+      displayedIdsRef.current.add(post.id)
       return [{ type: 'post', post }, ...prev]
     })
   }

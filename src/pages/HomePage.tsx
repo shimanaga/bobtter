@@ -10,8 +10,10 @@ interface HomePageProps {
 }
 
 export default function HomePage({ channels }: HomePageProps) {
-  const { mainExcludedIds } = useChannelPrefs()
-  const { items, loading, loadingMore, hasMore, fetchMore, updateItem, deleteItem, addPost } = useTimeline(undefined, mainExcludedIds)
+  const { mainExcludedIds, prefsReady } = useChannelPrefs()
+  // 除外チャンネルが確定してから読み込む（未確定のまま読むと、確定後にもう一度読み直すことになる）
+  const { items, loading, loadingMore, hasMore, fetchMore, updateItem, deleteItem, addPost } =
+    useTimeline({ excludeChannelIds: mainExcludedIds, enabled: prefsReady })
 
   return (
     <div className="max-w-xl mx-auto py-6 px-4">

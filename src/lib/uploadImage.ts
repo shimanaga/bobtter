@@ -1,4 +1,8 @@
-import imageCompression from 'browser-image-compression'
+// 画像圧縮ライブラリは大きいので、実際に画像を添付したときに初めて読み込む
+async function compress(file: File, options: Parameters<typeof import('browser-image-compression').default>[1]) {
+  const { default: imageCompression } = await import('browser-image-compression')
+  return imageCompression(file, options)
+}
 
 export const VIDEO_MAX_BYTES = 50 * 1024 * 1024 // 50 MB
 
@@ -22,7 +26,7 @@ export function isVideo(file: File) {
 
 /** 投稿画像を圧縮して R2 にアップロードし、公開 URL を返す */
 export async function uploadPostImage(file: File, accessToken: string): Promise<string> {
-  const compressed = await imageCompression(file, COMPRESSION_OPTIONS)
+  const compressed = await compress(file, COMPRESSION_OPTIONS)
   return uploadToR2(compressed, 'posts', accessToken)
 }
 
@@ -34,34 +38,29 @@ export async function uploadVideo(file: File, accessToken: string): Promise<stri
 
 /** アバター画像を圧縮して R2 にアップロードし、公開 URL を返す */
 export async function uploadAvatar(file: File, accessToken: string): Promise<string> {
-  const compressed = await imageCompression(file, AVATAR_OPTIONS)
+  const compressed = await compress(file, AVATAR_OPTIONS)
   return uploadToR2(compressed, 'avatars', accessToken)
 }
 
 /** リアクション画像を圧縮して R2 にアップロードし、公開 URL を返す */
 export async function uploadReactionImage(file: File, accessToken: string): Promise<string> {
-  const compressed = await imageCompression(file, AVATAR_OPTIONS)
+  const compressed = await compress(file, AVATAR_OPTIONS)
   return uploadToR2(compressed, 'reactions', accessToken)
 }
+
+const ALLOWED_TYPES = new Set([
+  'image/webp', 'image/jpeg', 'image/png', 'image/gif',
+  'video/mp4', 'video/quicktime', 'video/webm', 'video/x-m4v',
+])
 
 async function uploadToR2(
   file: Blob | File,
   folder: 'posts' | 'avatars' | 'reactions',
   accessToken: string,
 ): Promise<string> {
-  // 拡張子を MIME タイプから推定
-  const mimeToExt: Record<string, string> = {
-    'image/webp': 'webp',
-    'image/jpeg': 'jpg',
-    'image/png': 'png',
-    'image/gif': 'gif',
-    'video/mp4': 'mp4',
-    'video/quicktime': 'mov',
-    'video/webm': 'webm',
-    'video/x-m4v': 'm4v',
-    'video/hevc': 'mov',
-  }
-  const ext = mimeToExt[file.type] ?? 'bin'
+  // サーバーが受け付ける Content-Type に正規化する（拡張子はサーバー側で決める）
+  const contentType = file.type === 'video/hevc' ? 'video/quicktime' : file.type
+  if (!ALLOWED_TYPES.has(contentType)) throw new Error('対応していないファイル形式です')
 
   const res = await fetch(
     `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/get-upload-url`,
@@ -71,7 +70,7 @@ async function uploadToR2(
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${accessToken}`,
       },
-      body: JSON.stringify({ folder, ext, content_type: file.type }),
+      body: JSON.stringify({ folder, content_type: contentType, size: file.size }),
     },
   )
 
@@ -89,8 +88,9 @@ async function uploadToR2(
   for (let attempt = 1; attempt <= 3; attempt++) {
     uploadRes = await fetch(upload_url, {
       method: 'PUT',
+      // Content-Type は署名に含まれているので、発行時と同じ値を送る必要がある
       headers: {
-        'Content-Type': file.type,
+        'Content-Type': contentType,
         'x-amz-content-sha256': 'UNSIGNED-PAYLOAD',
       },
       body: file,

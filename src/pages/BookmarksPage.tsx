@@ -29,7 +29,7 @@ export default function BookmarksPage({ channels }: BookmarksPageProps) {
         if (!data) return
 
         const rawPosts = data.map(b => b.posts).filter(Boolean) as unknown as PostWithMeta[]
-        const metaMap = await fetchPostsMeta(rawPosts.map(p => p.id), profile!.id)
+        const metaMap = await fetchPostsMeta(rawPosts.map(p => p.id))
 
         setPosts(rawPosts.map(p => ({ ...p, ...metaOf(metaMap, p.id), bookmarked_by_me: true })))
       } finally {

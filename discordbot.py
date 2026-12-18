@@ -6,16 +6,24 @@ from discord.app_commands import describe
 from aiohttp import web
 import os
 import random
+import hmac
+import sys
 
 TOKEN = os.environ.get("BOT_TOKEN")
 BOT_SECRET = os.environ.get("BOT_SECRET")  # Supabase Secrets の DISCORD_BOT_SECRET と同じ値
+
+# BOT_SECRET が未設定だと、ヘッダーなしのリクエストが認証を通ってしまう
+# （None == None）。誰でも Bot 名義で DM を送れる踏み台になるため、起動自体を止める。
+# BOT_SECRET は 32 文字以上のランダム文字列を推奨（例: python -c "import secrets;print(secrets.token_urlsafe(32))"）
+if not TOKEN or not BOT_SECRET:
+    sys.exit("BOT_TOKEN と BOT_SECRET を環境変数に設定してください")
 intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix=commands.when_mentioned_or("!"), intents=intents)
 tree = bot.tree
 
-admin_id = [447551013763678208]
-q_id = [736041262288863314, 1146920779695542282, 325699632036446212, 743312946955812946, 748104554456940545, 935384717971312660, 830582346767400971, 165918545975181312, 451040362094526490, 847816792932220938, 506825535272386581, 316906181174099970, 595811416351703101, 871743426620706847, 720937043328368680, 834389536510443540, 937539245415997471, 256690534582714368, 341211236496572428, 893874919878836294, 969227021345492992, 344004546504425473, 596886848605913098, 955087114859589702, 740956031625986199, 467064272212590602, 690852174267416646, 784973409654276126, 982236550161125398, 461725672658698267, 557485522344214529, 708298047184044122, 703431721483370518, 400864007507935240, 848596266094559313, 237711240632336384, 733977065627320361]
+# 管理者の Discord ID（環境変数で渡す。カンマ区切り）
+admin_id = [int(x) for x in os.environ.get("BOT_ADMIN_IDS", "").split(",") if x.strip()]
 LOG_GUILD_ID = 1400145776381919272
 LOG_CHANNEL_ID = 1423007458959429673
 
@@ -26,13 +34,39 @@ LOG_CHANNEL_ID = 1423007458959429673
 # Body:   {"discord_id": "123456789", "message": "認証コード: 123456"}
 # ============================================================
 
+def _authorized(request: web.Request) -> bool:
+    # 定数時間比較（タイミング差から秘密値を推測されないように）
+    given = request.headers.get("X-Bot-Secret", "")
+    return hmac.compare_digest(given.encode(), BOT_SECRET.encode())
+
+async def handle_resolve_user(request: web.Request) -> web.Response:
+    if not _authorized(request):
+        return web.Response(status=401, text="Unauthorized")
+    try:
+        data = await request.json()
+        username = str(data["username"]).lower().lstrip("@")
+    except Exception:
+        return web.Response(status=400, text="Bad Request")
+    guild = bot.get_guild(LOG_GUILD_ID)
+    if not guild:
+        return web.json_response({"error": "Guild not found"}, status=500)
+    try:
+        members = await guild.query_members(query=username, limit=10)
+        member = next((m for m in members if m.name.lower() == username), None)
+        if not member:
+            return web.json_response({"error": "User not found"}, status=404)
+        return web.json_response({"discord_id": str(member.id), "display_name": member.display_name})
+    except Exception as e:
+        print(f"[resolve-user] exception: {e}")
+        return web.json_response({"error": "internal error"}, status=500)
+
 async def handle_send_dm(request: web.Request) -> web.Response:
-    if request.headers.get("X-Bot-Secret") != BOT_SECRET:
+    if not _authorized(request):
         return web.Response(status=401, text="Unauthorized")
     try:
         data = await request.json()
         user_id = int(data["discord_id"])
-        message = data["message"]
+        message = str(data["message"])[:2000]
     except Exception:
         return web.Response(status=400, text="Bad Request")
     try:
@@ -44,11 +78,13 @@ async def handle_send_dm(request: web.Request) -> web.Response:
     except discord.Forbidden:
         return web.Response(status=403, text="Cannot send DM to this user")
     except Exception as e:
-        return web.Response(status=500, text=str(e))
+        print(f"[send-dm] exception: {e}")
+        return web.Response(status=500, text="internal error")
 
 async def start_web_server():
     port = int(os.environ.get("PORT", 8080))
-    app = web.Application()
+    app = web.Application(client_max_size=16 * 1024)
+    app.router.add_post("/resolve-user", handle_resolve_user)
     app.router.add_post("/send-dm", handle_send_dm)
     runner = web.AppRunner(app)
     await runner.setup()

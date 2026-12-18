@@ -3,28 +3,20 @@ import { supabase } from '../lib/supabase'
 
 type Step = 'input' | 'code'
 
-const ALLOWED_USERNAMES = [
-  '1692.3.1', 'mirufiru3', 'mirifiru3', 'sehayaijiko',
-  'katsuobushi9195', 'nossan25', 'frosiky1314', 'nosu8118', 'azalea_171',
-]
-
 export default function LoginPage() {
   const [step, setStep] = useState<Step>('input')
   const [username, setUsername] = useState('')
-  const [discordId, setDiscordId] = useState('')
+  // サーバーが発行する推測不能なリクエスト ID（Discord ID はクライアントに渡さない）
+  const [requestId, setRequestId] = useState('')
   const [code, setCode] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   async function requestCode(e: React.FormEvent) {
     e.preventDefault()
+    // 招待済みかどうかはサーバー側（invited_usernames テーブル）で判定する。
     const trimmed = username.trim().toLowerCase()
     if (!trimmed) return
-
-    if (!ALLOWED_USERNAMES.includes(trimmed)) {
-      setError('招待されていないユーザー名です。')
-      return
-    }
 
     setError(null)
     setLoading(true)
@@ -38,7 +30,7 @@ export default function LoginPage() {
       body: JSON.stringify({ username: trimmed }),
     })
 
-    const json = await res.json()
+    const json = await res.json().catch(() => ({}))
     setLoading(false)
 
     if (!res.ok) {
@@ -46,7 +38,7 @@ export default function LoginPage() {
       return
     }
 
-    setDiscordId(json.discord_id)
+    setRequestId(json.request_id)
     setStep('code')
   }
 
@@ -63,12 +55,12 @@ export default function LoginPage() {
         'Authorization': `Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`,
       },
       body: JSON.stringify({
-        discord_id: discordId.trim(),
+        request_id: requestId,
         code: code.trim(),
       }),
     })
 
-    const json = await res.json()
+    const json = await res.json().catch(() => ({}))
     setLoading(false)
 
     if (!res.ok) {
@@ -189,7 +181,7 @@ export default function LoginPage() {
 
               <button
                 type="button"
-                onClick={() => { setStep('input'); setCode(''); setDiscordId(''); setError(null) }}
+                onClick={() => { setStep('input'); setCode(''); setRequestId(''); setError(null) }}
                 className="w-full text-sm py-1"
                 style={{ color: 'var(--text-3)' }}
               >

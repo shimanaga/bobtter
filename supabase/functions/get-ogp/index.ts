@@ -1,4 +1,4 @@
-import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -25,11 +25,21 @@ function decodeEntities(str: string): string {
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
 }
 
-function toAbsoluteUrl(url: string, base: string): string {
-  if (!url) return url
-  if (url.startsWith('http')) return url
-  if (url.startsWith('//')) return 'https:' + url
-  try { return new URL(url, base).href } catch { return url }
+/** 相対 URL を絶対 URL にし、http(s) 以外（javascript: など）は捨てる */
+function toAbsoluteUrl(url: string, base: string): string | null {
+  if (!url) return null
+  try {
+    const u = new URL(url.startsWith('//') ? 'https:' + url : url, base)
+    return ['http:', 'https:'].includes(u.protocol) ? u.href : null
+  } catch { return null }
+}
+
+// <meta charset> / Content-Type から文字コードを推定する（Shift_JIS や EUC-JP のサイト対策）
+function detectCharset(contentType: string | null, head: Uint8Array): string {
+  const fromHeader = contentType?.match(/charset=["']?([\w-]+)/i)?.[1]
+  if (fromHeader) return fromHeader
+  const ascii = new TextDecoder('latin1').decode(head.subarray(0, 4096))
+  return ascii.match(/<meta[^>]+charset=["']?([\w-]+)/i)?.[1] ?? 'utf-8'
 }
 
 // ----------------------------------------------------------------
@@ -85,7 +95,7 @@ function isBlockedHost(hostname: string): boolean {
 async function safeFetch(start: URL, signal: AbortSignal): Promise<Response> {
   let url = start
   for (let hop = 0; hop < 5; hop++) {
-    if (isBlockedHost(url.hostname)) throw new Error('blocked host')
+    if (isBlockedHost(url.hostname) || await resolvesToBlocked(url.hostname)) throw new Error('blocked host')
     const res = await fetch(url.href, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; Bobtter/1.0)',
@@ -108,11 +118,41 @@ async function safeFetch(start: URL, signal: AbortSignal): Promise<Response> {
   throw new Error('too many redirects')
 }
 
-serve(async (req) => {
+// ホスト名を DNS で引き、内部アドレスに解決される名前（例: 127.0.0.1.nip.io）を遮断する
+async function resolvesToBlocked(hostname: string): Promise<boolean> {
+  if (/^[\d.]+$/.test(hostname) || hostname.includes(':')) return false  // IP リテラルは isBlockedHost で判定済み
+  // 実行環境が DNS 解決 API を提供していない場合はこの追加チェックだけ省略する
+  if (typeof Deno.resolveDns !== 'function') return false
+  const lookup = (type: 'A' | 'AAAA') =>
+    Deno.resolveDns(hostname, type).then(r => r as string[], () => null)
+  const [a, aaaa] = await Promise.all([lookup('A'), lookup('AAAA')])
+  const ips = [...(a ?? []), ...(aaaa ?? [])]
+  return ips.some(ip => isBlockedHost(ip.includes(':') ? `[${ip}]` : ip))
+}
+
+const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+  status,
+  headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=3600' },
+})
+
+Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
 
+  // 招待済みメンバーのみ利用可（誰でも使える汎用プロキシにしない）
+  const authHeader = req.headers.get('Authorization')
+  if (!authHeader) return json({ error: 'unauthorized' }, 401)
+  const supabase = createClient(
+    Deno.env.get('SUPABASE_URL')!,
+    Deno.env.get('SUPABASE_ANON_KEY')!,
+    { global: { headers: { Authorization: authHeader } } },
+  )
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) return json({ error: 'unauthorized' }, 401)
+  const { data: member } = await supabase.from('profiles').select('id').eq('id', user.id).maybeSingle()
+  if (!member) return json({ error: 'forbidden' }, 403)
+
   const urlParam = new URL(req.url).searchParams.get('url')
-  if (!urlParam) return new Response(JSON.stringify({ error: 'missing url' }), { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+  if (!urlParam) return json({ error: 'missing url' }, 400)
 
   let targetUrl: URL
   try {
@@ -120,7 +160,7 @@ serve(async (req) => {
     if (!['http:', 'https:'].includes(targetUrl.protocol)) throw new Error('invalid protocol')
     if (isBlockedHost(targetUrl.hostname)) throw new Error('blocked host')
   } catch {
-    return new Response(JSON.stringify({ error: 'invalid url' }), { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+    return json({ error: 'invalid url' }, 400)
   }
 
   try {
@@ -128,32 +168,41 @@ serve(async (req) => {
     const timeout = setTimeout(() => controller.abort(), 8000)
 
     const response = await safeFetch(targetUrl, controller.signal)
-    clearTimeout(timeout)
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
 
     const reader = response.body?.getReader()
     if (!reader) throw new Error('no body')
-    let html = ''
+    // 先頭 200KB まで（</head> が来たら打ち切り）をバイト列で集め、最後に一度だけデコードする。
+    // （以前は断片ごとに TextDecoder を作り直していたため、断片の境目で日本語が化けていた）
+    const chunks: Uint8Array[] = []
     let bytes = 0
+    const asciiProbe = new TextDecoder('latin1')
     while (bytes < 200 * 1024) {
       const { done, value } = await reader.read()
       if (done) break
-      html += new TextDecoder().decode(value)
+      chunks.push(value)
       bytes += value.length
-      if (html.includes('</head>')) break
+      if (asciiProbe.decode(value).includes('</head>')) break
     }
-    reader.cancel()
+    reader.cancel().catch(() => {})
+    const buf = new Uint8Array(bytes)
+    let off = 0
+    for (const c of chunks) { buf.set(c, off); off += c.length }
+    let decoder: TextDecoder
+    try { decoder = new TextDecoder(detectCharset(response.headers.get('content-type'), buf)) }
+    catch { decoder = new TextDecoder('utf-8') }
+    const html = decoder.decode(buf)
+    clearTimeout(timeout)
 
     const title = getMeta(html, 'og:title') ?? html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() ?? null
     const description = getMeta(html, 'og:description', 'description')
-    let image = getMeta(html, 'og:image', 'og:image:url')
-    if (image) image = toAbsoluteUrl(image, targetUrl.href)
+    const rawImage = getMeta(html, 'og:image', 'og:image:url')
+    const image = rawImage ? toAbsoluteUrl(rawImage, targetUrl.href) : null
     const siteName = getMeta(html, 'og:site_name')
 
-    return new Response(JSON.stringify({ title, description, image, siteName }), {
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    })
+    return json({ title, description, image, siteName })
   } catch (e) {
-    return new Response(JSON.stringify({ error: String(e) }), { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+    console.error('get-ogp error:', e)
+    return json({ error: 'fetch failed' }, 502)
   }
 })

@@ -34,11 +34,12 @@ const EMPTY_META: PostMeta = {
  * 数えていたため、投稿が人気になるほど転送量が線形に増えていた。
  * 集計は get_posts_meta（DB 関数）に寄せて件数だけを返す。
  */
-export async function fetchPostsMeta(ids: string[], uid: string): Promise<Map<string, PostMeta>> {
+export async function fetchPostsMeta(ids: string[]): Promise<Map<string, PostMeta>> {
   const map = new Map<string, PostMeta>()
   if (ids.length === 0) return map
 
-  const { data, error } = await supabase.rpc('get_posts_meta', { p_ids: ids, p_uid: uid })
+  // 「自分」は DB 側で auth.uid() から決める（引数で他人の ID を渡せないように）
+  const { data, error } = await supabase.rpc('get_posts_meta', { p_ids: ids })
   if (error || !data) return map
 
   for (const row of data) {
