@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useState, useEffect, useRef } from 'react'
+import { useParams, useNavigate, useLocation } from 'react-router-dom'
 import { ArrowLeft } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { POST_SELECT, fetchPostsMeta, metaOf } from '../lib/queries'
@@ -13,29 +13,46 @@ interface Props {
   channels: Channel[]
 }
 
+// 一度開いた投稿詳細（戻る・進むで再訪したとき即表示する。裏で取り直す）
+const detailCache = new Map<string, { post: PostWithMeta; parent: PostWithMeta | null; replies: PostWithMeta[] }>()
+
 export default function PostDetailPage({ channels }: Props) {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   // profile の取得完了を待たず、セッションの user.id で読み始める
   const { user } = useAuth()
+  // タイムラインから開いたときは、その投稿のデータが渡ってくる
+  const passedPost = (useLocation().state as { post?: PostWithMeta } | null)?.post
 
   const [post, setPost] = useState<PostWithMeta | null>(null)
   const [parent, setParent] = useState<PostWithMeta | null>(null)
   const [replies, setReplies] = useState<PostWithMeta[]>([])
   const [loading, setLoading] = useState(true)
+  // 別の投稿へ移ったあとに、前の投稿の読み込み結果で上書きしないための番号
+  const loadTokenRef = useRef(0)
 
   useEffect(() => {
     if (!id || !user) return
     load()
   }, [id, user?.id])
 
-  async function load() {
-    setLoading(true)
-    setPost(null)
-    setParent(null)
-    setReplies([])
+  // 表示内容が変わるたび、再訪用に覚えておく
+  useEffect(() => {
+    if (id && post && post.id === id) detailCache.set(id, { post, parent, replies })
+  }, [id, post, parent, replies])
 
-    const endPosts = beginLoading('投稿を読み込んでいます...')
+  async function load() {
+    const token = ++loadTokenRef.current
+    // 手元にあるもの（前回の詳細 → タイムラインから渡された投稿）を先に出す
+    const known = id ? detailCache.get(id) : undefined
+    const initialPost = known?.post ?? (passedPost && passedPost.id === id ? passedPost : null)
+    setPost(initialPost)
+    setParent(known?.parent ?? null)
+    setReplies(known?.replies ?? [])
+    setLoading(!initialPost)
+
+    // 何も出せていないときだけ読み込み中を表示する（出せているときは長引いたときだけ）
+    const endPosts = beginLoading('投稿を読み込んでいます...', { quiet: !!initialPost })
 
     try {
       // 投稿本体と返信一覧は独立しているので並列で取得
@@ -43,19 +60,26 @@ export default function PostDetailPage({ channels }: Props) {
         supabase.from('posts').select(POST_SELECT).eq('id', id!).single(),
         supabase.from('posts').select(POST_SELECT).eq('parent_id', id!).order('created_at', { ascending: true }),
       ])
-      if (!postData) return
+      if (token !== loadTokenRef.current) return
+      if (!postData) {
+        // 削除された投稿など。手元の古い表示を残さない
+        if (id) detailCache.delete(id)
+        setPost(null)
+        return
+      }
 
       // メタ集計は親 ID も先に含められるので、親の行取得と並列で 1 往復にまとめる
       const metaIds = [postData.id, ...(repliesData ?? []).map(r => r.id)]
       if (postData.parent_id) metaIds.push(postData.parent_id)
 
-      const endMeta = beginLoading('リアクションを読み込んでいます...')
+      const endMeta = beginLoading('リアクションを読み込んでいます...', { quiet: true })
       const [metaMap, parentRes] = await Promise.all([
         fetchPostsMeta(metaIds),
         postData.parent_id
           ? supabase.from('posts').select(POST_SELECT).eq('id', postData.parent_id).single()
           : Promise.resolve(null),
       ]).finally(endMeta)
+      if (token !== loadTokenRef.current) return
 
       const withMeta = (p: any): PostWithMeta => ({ ...p, ...metaOf(metaMap, p.id) })
       setPost(withMeta(postData))

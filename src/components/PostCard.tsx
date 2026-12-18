@@ -583,7 +583,7 @@ export default function PostCard({ post, channels, onUpdate, onDelete, showChann
         />
       )}
       <article
-        onClick={() => { if (!noNavigate) navigate(`/post/${post.id}`) }}
+        onClick={() => { if (!noNavigate) navigate(`/post/${post.id}`, { state: { post } }) }}
         className={`post-enter ${depth > 0 ? 'pl-10' : ''} ${!noNavigate ? 'cursor-pointer' : ''}`}
         style={noBorderBottom ? undefined : { borderBottom: '1px solid var(--border)' }}
       >

@@ -16,20 +16,36 @@ function notify() {
   listeners.forEach(fn => fn())
 }
 
-/** ローディング開始を登録し、終了用の関数を返す（多重呼び出しは無害） */
-export function beginLoading(label: string): () => void {
+/**
+ * ローディング開始を登録し、終了用の関数を返す（多重呼び出しは無害）。
+ * quiet: 画面にはすでに内容が出ていて裏で更新しているだけのとき。
+ *        数秒以内に終われば何も表示せず、長引いたときだけ表示する。
+ */
+export function beginLoading(label: string, opts?: { quiet?: boolean }): () => void {
   const id = nextId++
-  entries.push({ id, label })
-  notify()
   let ended = false
+  let registered = false
+  const register = () => {
+    if (ended) return
+    registered = true
+    entries.push({ id, label })
+    notify()
+  }
+  const timer = opts?.quiet ? setTimeout(register, QUIET_DELAY_MS) : null
+  if (!timer) register()
   return () => {
     if (ended) return
     ended = true
+    if (timer) clearTimeout(timer)
+    if (!registered) return
     const i = entries.findIndex(e => e.id === id)
     if (i >= 0) entries.splice(i, 1)
     notify()
   }
 }
+
+// 裏での更新がこれより長引いたら表示する
+const QUIET_DELAY_MS = 3000
 
 /** 現在表示すべきラベル（最後に登録されたもの）。なければ null */
 export function currentLoadingLabel(): string | null {

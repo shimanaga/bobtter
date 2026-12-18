@@ -10,15 +10,24 @@ interface BookmarksPageProps {
   channels: Channel[]
 }
 
+// 前回表示したブックマーク（画面を行き来したとき即表示し、裏で取り直す）
+let bookmarksCache: { uid: string; posts: PostWithMeta[] } | null = null
+
 export default function BookmarksPage({ channels }: BookmarksPageProps) {
   const { profile } = useAuth()
-  const [posts, setPosts] = useState<PostWithMeta[]>([])
-  const [loading, setLoading] = useState(true)
+  const initial = profile && bookmarksCache?.uid === profile.id ? bookmarksCache.posts : null
+  const [posts, setPosts] = useState<PostWithMeta[]>(initial ?? [])
+  const [loading, setLoading] = useState(!initial)
+
+  useEffect(() => {
+    if (profile) bookmarksCache = { uid: profile.id, posts }
+  }, [profile?.id, posts])
 
   useEffect(() => {
     if (!profile) return
     async function load() {
-      const end = beginLoading('ブックマークを読み込んでいます...')
+      const hasCache = bookmarksCache?.uid === profile!.id
+      const end = beginLoading('ブックマークを読み込んでいます...', { quiet: hasCache })
       try {
         const { data } = await supabase
           .from('bookmarks')
