@@ -7,6 +7,7 @@ import { supabase } from './lib/supabase'
 import type { Channel } from './lib/database.types'
 import Layout from './components/Layout'
 import BootScreen from './components/BootScreen'
+import LoadingToast from './components/LoadingToast'
 import { beginLoading } from './lib/loadingBus'
 import LoginPage from './pages/LoginPage'
 import HomePage from './pages/HomePage'
@@ -79,6 +80,8 @@ export default function App() {
       <BrowserRouter basename="/bobtter">
         <AuthProvider>
           <AppRoutes />
+          {/* 起動中・ログイン画面・ログイン後のどこでも同じ場所に段階を出す */}
+          <LoadingToast />
         </AuthProvider>
       </BrowserRouter>
     </ThemeProvider>

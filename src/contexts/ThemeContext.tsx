@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
+import { ensureFonts } from '../lib/fonts'
 
 export type Theme = 'cyber' | 'cute'
 
@@ -28,6 +29,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     // cyber は :root のデフォルトなので属性を外す
     if (theme === 'cute') document.documentElement.dataset.theme = 'cute'
     else delete document.documentElement.dataset.theme
+    ensureFonts(theme)
     try { localStorage.setItem(STORAGE_KEY, theme) } catch { /* 無視 */ }
   }, [theme])
 
