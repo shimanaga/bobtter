@@ -6,6 +6,8 @@ import { ThemeProvider } from './contexts/ThemeContext'
 import { supabase } from './lib/supabase'
 import type { Channel } from './lib/database.types'
 import Layout from './components/Layout'
+import BootScreen from './components/BootScreen'
+import { beginLoading } from './lib/loadingBus'
 import LoginPage from './pages/LoginPage'
 import HomePage from './pages/HomePage'
 import ChannelPage from './pages/ChannelPage'
@@ -29,21 +31,19 @@ function AppRoutes() {
 
   useEffect(() => {
     if (!session) return
+    // 前回の一覧がない（初回・ログアウト後）ときだけ、読み込み中であることを表示する
+    const end = readChannelsCache().length === 0 ? beginLoading('チャンネル一覧を読み込んでいます...') : () => {}
     supabase.from('channels').select('*').order('position').then(({ data }) => {
+      end()
       if (!data) return
       setChannels(data)
       try { localStorage.setItem(CHANNELS_CACHE_KEY, JSON.stringify(data)) } catch { /* ignore */ }
     })
-  }, [session])
+    return end
+  }, [session?.user.id])
 
   if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center" style={{ backgroundColor: 'var(--bg-base)' }}>
-        <div className="font-display text-4xl font-bold" style={{ color: 'var(--accent)', opacity: 0.3 }}>
-          Bobtter
-        </div>
-      </div>
-    )
+    return <BootScreen status="ログイン状態を確認しています..." />
   }
 
   if (!session) {

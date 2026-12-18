@@ -5,11 +5,21 @@ import { subscribeLoading, currentLoadingLabel } from '../lib/loadingBus'
 // 表示までの猶予。これより速く終わる読み込みではトーストを出さない（チラつき防止）
 const SHOW_DELAY_MS = 250
 const FADE_MS = 200
+// 同じ段階にこれより長く留まったら「時間がかかっています」と添える（止まった場所の手がかりにもなる）
+const SLOW_AFTER_MS = 10_000
 
 export default function LoadingToast() {
   const label = useSyncExternalStore(subscribeLoading, currentLoadingLabel)
   const [shown, setShown] = useState<string | null>(null)
   const [visible, setVisible] = useState(false)
+  const [slow, setSlow] = useState(false)
+
+  useEffect(() => {
+    setSlow(false)
+    if (!label) return
+    const t = setTimeout(() => setSlow(true), SLOW_AFTER_MS)
+    return () => clearTimeout(t)
+  }, [label])
 
   useEffect(() => {
     if (label) {
@@ -47,7 +57,7 @@ export default function LoadingToast() {
         style={{ border: '2px solid #3b82f6', borderTopColor: 'transparent' }}
       />
       <span className="text-xs font-semibold whitespace-nowrap" style={{ color: '#4b5563' }}>
-        {shown}
+        {shown}{slow && label === shown ? '（時間がかかっています）' : ''}
       </span>
     </div>,
     document.body
