@@ -1,4 +1,4 @@
-import { useState, useEffect, useSyncExternalStore } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { subscribeLoading, currentLoadingLabel } from '../lib/loadingBus'
 
@@ -8,12 +8,36 @@ const FADE_MS = 200
 // 同じ段階にこれより長く留まったら「時間がかかっています」と添える（止まった場所の手がかりにもなる）
 const SLOW_AFTER_MS = 10_000
 
+// index.html の起動時表示（JS が届く前から出ている）。最初の描画でこちらに引き継ぐ
+const bootToastAtLoad = typeof document !== 'undefined' && !!document.getElementById('boot-toast')
+
 export default function LoadingToast() {
   const label = useSyncExternalStore(subscribeLoading, currentLoadingLabel)
   const [shown, setShown] = useState<string | null>(null)
   const [visible, setVisible] = useState(false)
-  const [slow, setSlow] = useState(false)
+  // 起動時表示を引き継ぐ間は、待ち時間なしで表示する（段階が変わっても表示が一瞬消えないように）
+  const handoffRef = useRef(bootToastAtLoad)
 
+  useLayoutEffect(() => {
+    if (!handoffRef.current) return
+    if (label) {
+      // React 側の表示に切り替えてから、起動時表示を消す
+      handoffRef.current = false
+      setShown(label)
+      setVisible(true)
+      document.getElementById('boot-toast')?.remove()
+      return
+    }
+    // 読み込み中のものがない（ログイン画面など）ときは、少し待って起動時表示を消す
+    const t = setTimeout(() => {
+      if (!handoffRef.current) return
+      handoffRef.current = false
+      document.getElementById('boot-toast')?.remove()
+    }, 300)
+    return () => clearTimeout(t)
+  }, [label])
+
+  const [slow, setSlow] = useState(false)
   useEffect(() => {
     setSlow(false)
     if (!label) return
@@ -22,18 +46,20 @@ export default function LoadingToast() {
   }, [label])
 
   useEffect(() => {
+    if (handoffRef.current) return
     if (label) {
       // 既に表示中ならラベルだけ差し替え（投稿→リアクション等の遷移）
       if (visible) { setShown(label); return }
       const t = setTimeout(() => { setShown(label); setVisible(true) }, SHOW_DELAY_MS)
       return () => clearTimeout(t)
     }
-    if (visible) {
-      setVisible(false)
+    // フェードアウトしてから要素を外す（以前は visible の変化で待ち時間が取り消され、透明な要素が残っていた）
+    if (visible) { setVisible(false); return }
+    if (shown) {
       const t = setTimeout(() => setShown(null), FADE_MS)
       return () => clearTimeout(t)
     }
-  }, [label, visible])
+  }, [label, visible, shown])
 
   if (!shown) return null
 

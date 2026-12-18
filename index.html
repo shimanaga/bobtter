@@ -9,39 +9,48 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <!-- API への DNS+TLS ハンドシェイクを JS 読み込みと並行して先に済ませる -->
     <link rel="preconnect" href="%VITE_SUPABASE_URL%" crossorigin />
-    <!-- Web フォントの CSS は描画を止めないよう非同期で読み込む（届くまではシステムフォントで表示） -->
-    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&family=Nunito:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=M+PLUS+Rounded+1c:wght@400;500;700;800&display=swap" onload="this.onload=null;this.rel='stylesheet'" />
-    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&family=Nunito:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=M+PLUS+Rounded+1c:wght@400;500;700;800&display=swap" /></noscript>
     <script>
-      // テーマを描画前に適用（チラつき防止）
-      try {
-        var t = localStorage.getItem('bobtter-theme')
-        if (t === 'cute') document.documentElement.dataset.theme = 'cute'
-      } catch (e) {}
+      ;(function () {
+        // テーマを描画前に適用（チラつき防止）
+        var cute = false
+        try {
+          cute = localStorage.getItem('bobtter-theme') === 'cute'
+          if (cute) document.documentElement.dataset.theme = 'cute'
+        } catch (e) {}
+        // Web フォントはテーマに必要な分だけ、描画を止めない形で読み込む（src/lib/fonts.ts と同じ URL）
+        var families = 'family=Syne:wght@400;500;600;700;800&family=Nunito:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500'
+        if (cute) families += '&family=M+PLUS+Rounded+1c:wght@400;500;700;800'
+        var link = document.createElement('link')
+        link.rel = 'stylesheet'
+        link.href = 'https://fonts.googleapis.com/css2?' + families + '&display=swap'
+        link.media = 'print'
+        link.onload = function () { link.media = 'all' }
+        document.head.appendChild(link)
+      })()
     </script>
     <style>
       /* 起動画面（JS が届く前から表示する。React 側の BootScreen も同じクラスを使う） */
-      .boot-screen { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.75rem; padding: 1rem; text-align: center; background-color: #0c0e10; }
+      .boot-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; background-color: #0c0e10; }
       .boot-title { font-family: 'Syne', 'Nunito', sans-serif; font-size: 2.25rem; font-weight: 700; color: #5bb8d4; opacity: 0.3; }
-      .boot-status { font-size: 0.8rem; color: #6b7f8a; }
-      .boot-slow { font-size: 0.75rem; color: #6b7f8a; opacity: 0.8; max-width: 20rem; }
       [data-theme='cute'] .boot-screen { background-color: #eef2f1; }
       [data-theme='cute'] .boot-title { color: #3fa8cc; font-family: 'M PLUS Rounded 1c', sans-serif; }
-      [data-theme='cute'] .boot-status, [data-theme='cute'] .boot-slow { color: #8a918f; }
+      /* 段階表示。React 側の LoadingToast と同じ見た目・位置（React が描画したらそちらに引き継ぐ） */
+      #boot-toast { position: fixed; left: 50%; bottom: 4.25rem; transform: translateX(-50%); z-index: 50; display: flex; align-items: center; gap: 0.625rem; max-width: calc(100vw - 2rem); padding: 0.5rem 1rem 0.5rem 0.875rem; border-radius: 9999px; background: #fff; border: 1px solid rgba(0,0,0,0.08); box-shadow: 0 4px 16px rgba(0,0,0,0.18), 0 1px 3px rgba(0,0,0,0.1); font-family: 'Nunito', sans-serif; font-size: 0.75rem; line-height: 1rem; font-weight: 600; color: #4b5563; }
+      @media (min-width: 768px) { #boot-toast { bottom: 1.5rem; } }
+      #boot-toast .spin { width: 0.875rem; height: 0.875rem; flex-shrink: 0; border-radius: 9999px; border: 2px solid #3b82f6; border-top-color: transparent; animation: boot-spin 1s linear infinite; }
+      @keyframes boot-spin { to { transform: rotate(360deg); } }
     </style>
   </head>
   <body>
     <div id="root">
-      <div class="boot-screen" role="status" aria-live="polite">
-        <div class="boot-title">Bobtter</div>
-        <div class="boot-status" id="boot-status">画面を準備しています...</div>
-      </div>
+      <div class="boot-screen"><div class="boot-title">Bobtter</div></div>
     </div>
+    <div id="boot-toast" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><span id="boot-toast-label">画面を準備しています...</span></div>
     <script>
-      // JS 本体が届かない・動かないときに、止まった段階を画面に出す（React が描画すると #boot-status は消える）
+      // JS 本体が届かない・動かないときに、止まった段階を表示する（React が起動すると LoadingToast がこの要素を引き継いで消す）
       (function () {
         function say(text) {
-          var el = document.getElementById('boot-status')
+          var el = document.getElementById('boot-toast-label')
           if (el) el.textContent = text
         }
         window.addEventListener('error', function (e) {
@@ -50,8 +59,8 @@
           else if (e.message) say('画面の準備中にエラーが発生しました: ' + e.message)
         }, true)
         setTimeout(function () {
-          say('画面の準備に時間がかかっています。通信状況を確認するか、再読み込みしてみてください（段階: プログラムの読み込み）')
-        }, 12000)
+          say('画面を準備しています...（時間がかかっています）')
+        }, 10000)
       })()
     </script>
     <script type="module" src="/src/main.tsx"></script>
