@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, useMemo, type ReactNode } from 'react'
 import { supabase } from '../lib/supabase'
 import { useAuth } from './AuthContext'
+import { beginLoading } from '../lib/loadingBus'
 import type { Channel, ChannelVisibility, ChannelWithPref } from '../lib/database.types'
 
 interface Pref { position: number; visibility: ChannelVisibility; hideReplies: boolean }
@@ -68,6 +69,12 @@ export function ChannelPrefsProvider({ channels, children }: { channels: Channel
   }, [uid])
 
   // 設定が変わるたびキャッシュへ書き戻す（move / setVisibility 等の更新も含む）
+  // 表示設定が決まるまでホームのタイムラインは読み込みを待つので、待っていることを表示する
+  useEffect(() => {
+    if (!uid || prefsReady) return
+    return beginLoading('表示設定を読み込んでいます...')
+  }, [uid, prefsReady])
+
   // 設定が 0 件でも保存しておく（次回「キャッシュあり＝設定確定」として即座に読み込めるように）
   useEffect(() => {
     if (uid && prefsReady) writePrefsCache(uid, prefs)

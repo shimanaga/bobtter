@@ -301,7 +301,8 @@ export function useTimeline({ channelSlug, channelId, excludeChannelIds, enabled
       setLoading(true)
     }
 
-    const endPosts = beginLoading('投稿を読み込んでいます...')
+    // キャッシュ表示中は「最新を確認中」、何も出ていないときは「読み込み中」
+    const endPosts = beginLoading(cached ? '最新の投稿を確認しています...' : '投稿を読み込んでいます...')
     const { data } = await buildQuery().finally(endPosts)
     if (loadTokenRef.current !== token) return
     if (!data) { setLoading(false); return }
