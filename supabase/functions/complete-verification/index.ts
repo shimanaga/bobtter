@@ -10,10 +10,12 @@
  * 環境変数:
  *   SUPABASE_URL              自動設定済み
  *   SUPABASE_SERVICE_ROLE_KEY 自動設定済み
- *   DISCORD_BOT_TOKEN         Bot トークン（初回登録時のアバター取得に使用）
+ *   DISCORD_BOT_TOKEN         Bot トークン（アイコン取得に使用）
+ *   R2_*                      アイコンを R2 にコピーするのに使用（_shared/discordAvatar.ts）
  */
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { currentDiscordAvatar, isDiscordDerivedAvatar } from '../_shared/discordAvatar.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -62,7 +64,7 @@ Deno.serve(async (req) => {
 
     if (!profile) {
       // Discord アバターを取得（失敗してもアカウント作成は続行）
-      const avatarUrl = await fetchDiscordAvatar(discord_id)
+      const avatarUrl = (await currentDiscordAvatar(discord_id))?.url ?? null
 
       // 新規ユーザー: auth.users に追加（プレースホルダーメール使用）
       const placeholderEmail = `${discord_id}@discord.bobtter.internal`
@@ -115,11 +117,12 @@ Deno.serve(async (req) => {
       }
       userId = authUser.user.id
 
-      // Discord 側でアバターを変えると旧 URL は 404 になるため、ログインのたびに取り直す。
+      // Discord 側でアイコンを変えていれば、ログインのたびに取り直す（R2 にコピーして使う）。
       // ユーザーが自分でアップロードした画像を使っている場合は avatar_url には触れない。
-      const latest = await fetchDiscordAvatar(discord_id)
+      const latest = (await currentDiscordAvatar(discord_id))?.url
       if (latest && latest !== profile.discord_avatar_url) {
-        const usingDiscordAvatar = !profile.avatar_url || profile.avatar_url === profile.discord_avatar_url
+        const usingDiscordAvatar = profile.avatar_url === profile.discord_avatar_url
+          || isDiscordDerivedAvatar(profile.avatar_url)
         await supabase
           .from('profiles')
           .update(usingDiscordAvatar
@@ -167,35 +170,4 @@ function json(data: unknown, status = 200) {
     status,
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
   })
-}
-
-/**
- * Discord API でユーザーのアバター URL を取得する。
- * アバターが未設定の場合はデフォルトアバター URL を返す。
- * Bot トークンが未設定または API 失敗時は null を返す（アカウント作成は続行）。
- */
-async function fetchDiscordAvatar(discordId: string): Promise<string | null> {
-  const token = Deno.env.get('DISCORD_BOT_TOKEN')
-  if (!token) return null
-
-  try {
-    const res = await fetch(`https://discord.com/api/v10/users/${discordId}`, {
-      headers: { Authorization: `Bot ${token}` },
-      signal: AbortSignal.timeout(3000),
-    })
-    if (!res.ok) return null
-
-    const user = await res.json() as { avatar: string | null }
-
-    if (user.avatar) {
-      // カスタムアバター（256px）。WebP を表示できない環境があるため PNG で取得する
-      return `https://cdn.discordapp.com/avatars/${discordId}/${user.avatar}.png?size=256`
-    } else {
-      // アバター未設定時は Discord のデフォルトアバター
-      const index = Number(BigInt(discordId) >> 22n) % 6
-      return `https://cdn.discordapp.com/embed/avatars/${index}.png`
-    }
-  } catch {
-    return null
-  }
 }

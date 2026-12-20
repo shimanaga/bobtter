@@ -289,7 +289,8 @@ export function useTimeline({ channelSlug, channelId, excludeChannelIds, enabled
 
     // キャッシュがあれば即時表示（loading は立てない）→ 裏で最新ページ1を取り直して差し替え。
     // メモリ（ページ遷移から戻ったとき）→ 端末保存（ページを開き直したとき）の順に探す。
-    const cached = timelineCache.get(cacheKey) ?? readCache<PersistedTimeline>(`timeline:${cacheKey}`, PERSIST_TTL)
+    const memoryCached = timelineCache.get(cacheKey)
+    const cached = memoryCached ?? readCache<PersistedTimeline>(`timeline:${cacheKey}`, PERSIST_TTL)
     if (cached) {
       cursorRef.current = cached.cursor
       setHasMore(cached.hasMore)
@@ -301,10 +302,12 @@ export function useTimeline({ channelSlug, channelId, excludeChannelIds, enabled
       setLoading(true)
     }
 
-    // 何も出ていないときだけ表示する。キャッシュを出している間の確認は、長引いたときだけ表示
-    const endPosts = cached
-      ? beginLoading('最新の投稿を確認しています...', { quiet: true })
-      : beginLoading('投稿を読み込んでいます...')
+    // 何も出ていないとき: 読み込み中を表示。
+    // 開いた直後（端末に保存した前回の投稿を表示中）: 古い内容かもしれないので確認中であることをすぐ表示。
+    // 画面を行き来して戻ったとき: 直前の内容なので、確認が長引いたときだけ表示。
+    const endPosts = !cached
+      ? beginLoading('投稿を読み込んでいます...')
+      : beginLoading('最新の投稿を確認しています...', { quiet: !!memoryCached })
     const { data } = await buildQuery().finally(endPosts)
     if (loadTokenRef.current !== token) return
     if (!data) { setLoading(false); return }
