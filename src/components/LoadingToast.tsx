@@ -5,6 +5,8 @@ import { subscribeLoading, currentLoadingLabel } from '../lib/loadingBus'
 // 表示までの猶予。これより速く終わる読み込みではトーストを出さない（チラつき防止）
 const SHOW_DELAY_MS = 250
 const FADE_MS = 200
+// 読み込みが終わってから消し始めるまでの猶予
+const HIDE_GRACE_MS = 300
 // 同じ段階にこれより長く留まったら「時間がかかっています」と添える（止まった場所の手がかりにもなる）
 const SLOW_AFTER_MS = 10_000
 
@@ -54,7 +56,11 @@ export default function LoadingToast() {
       return () => clearTimeout(t)
     }
     // フェードアウトしてから要素を外す（以前は visible の変化で待ち時間が取り消され、透明な要素が残っていた）
-    if (visible) { setVisible(false); return }
+    // 段階の切り替わり（ログイン確認 → 投稿の読み込み など）で一瞬途切れても消さない
+    if (visible) {
+      const t = setTimeout(() => setVisible(false), HIDE_GRACE_MS)
+      return () => clearTimeout(t)
+    }
     if (shown) {
       const t = setTimeout(() => setShown(null), FADE_MS)
       return () => clearTimeout(t)
